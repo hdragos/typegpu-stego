@@ -1,0 +1,36 @@
+{
+  "name": "typegpu-stego",
+  "version": "0.0.1",
+  "description": "Isomorphic TypeScript steganography library with WebGPU acceleration via TypeGPU and automatic CPU fallback.",
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": ["dist"],
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": ["steganography", "typescript", "webgpu", "typegpu", "lsb", "pvd"],
+  "author": "hasmasandragos",
+  "license": "MIT",
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}
