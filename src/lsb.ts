@@ -1,0 +1,268 @@
+import { assertValidPixelBuffer, type PixelBuffer } from './pixel-buffer';
+import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCodec } from './codec';
+import { addFraming, headerSize, readFramedLength, Framing } from './framing';
+
+/** Number of colour channels (R, G, B) that can carry data; alpha is skipped. */
+const RGB_CHANNELS = 3;
+/** Eight bit-planes per byte, so a valid per-channel mask is in [0, 255]. */
+const MAX_MASK = 0xff;
+
+/** Configuration for {@link LsbCodec}. Every field has a sensible default. */
+export interface LsbOptions {
+  /**
+   * Per-channel bit-plane selection: one bitmask for each of R, G, B, in that
+   * order. Within a mask, setting bit _i_ selects bit-plane _i_ of that channel
+   * (0 = least-significant … 7 = most-significant).
+   *
+   * Examples:
+   * - `[1, 1, 1]` (default) — bit 0 (the LSB) of every channel; least perceptible.
+   * - `[1, 2, 3]` — bit 0 of R, bit 1 of G, bits 0 and 1 of B.
+   * - `[0b11000, 0b11000, 0b11000]` — bits 3 and 4 of every channel.
+   * - `[7, 0, 0]` — the three lowest bits of red only; green and blue untouched.
+   *
+   * Capacity is the total number of selected planes across the three channels
+   * (per pixel). A mask of `0` leaves that channel entirely alone; at least one
+   * plane must be selected overall. Encoding and decoding must use the same masks.
+   */
+  readonly channelMasks?: readonly [number, number, number];
+  /** How the payload is delimited in the embedded stream; see {@link Framing}. Default `Framing.FULL`. */
+  readonly framing?: Framing;
+}
+
+/**
+ * The slot model.
+ *
+ * A "slot" is one place a single payload bit can live: a (channel, bit-plane)
+ * pair within a pixel — e.g. "red, bit 0" or "blue, bit 1". Which slots a pixel
+ * offers is fixed by the channel masks: `[1, 2, 3]` yields four slots per pixel
+ * — R/bit0, G/bit1, B/bit0, B/bit1. One slot holds exactly one bit, so the slot
+ * count per pixel (`slotsPerPixel`) is also the bits-per-pixel used for capacity.
+ *
+ * An `EmbedPlan` is the ordered list of those slots for ONE pixel — a template
+ * stamped onto every pixel in turn. `slotChannel[j]` / `slotPlane[j]` give the
+ * channel (0=R, 1=G, 2=B) and bit-plane of the j-th slot. Payload bits fill the
+ * global sequence pixel by pixel: all of pixel 0's slots, then pixel 1's, etc.
+ *
+ * Worked example — masks `[1, 2, 3]` on an RGBA image (4 bytes/pixel), giving
+ * four slots per pixel (R/bit0, G/bit1, B/bit0, B/bit1):
+ *
+ * payload bit:      0     1     2     3   │  4     5     6     7   │ 8 …
+ * pixel:            0     0     0     0   │  1     1     1     1   │ 2
+ * slot:             0     1     2     3   │  0     1     2     3   │ 0
+ * pixelByteOffset:  0     0     0     0   │  4     4     4     4   │ 8
+ * → data byte:      0     1     2     2   │  4     5     6     6   │ 8
+ * → bit-plane:      0     1     0     1   │  0     1     0     1   │ 0
+ *
+ * Egg-carton analogy: each pixel is a small carton with `slotsPerPixel` cups,
+ * and the plan is the blueprint of one carton (which cup maps to which channel
+ * and bit-plane). You drop payload bits into the cups left-to-right, carton
+ * after carton; when a carton is full you move to the next. In the embed/extract
+ * loops, `slot` is which cup in the current carton, and `pixelByteOffset` is
+ * where that carton begins in `data`.
+ */
+interface EmbedPlan {
+  readonly slotChannel: number[];
+  readonly slotPlane: number[];
+}
+
+/**
+ * Least-significant-bit steganography — CPU implementation.
+ *
+ * Embeds payload bits into the selected bit-planes of each pixel's R/G/B bytes
+ * (row-major; within a pixel, red's planes then green's then blue's, each in
+ * ascending bit order). Alpha is never read or written, so it passes through
+ * byte-exact — embedding into alpha would be an obvious steganalysis tell (see
+ * the pixel-buffer notes).
+ *
+ * Encoding and decoding must use matching options (`channelMasks`, `framing`).
+ * Framing lives in a shared module, separate from the raw bit loop, so the
+ * forthcoming GPU backend can reuse it and only swap out the per-sample work.
+ */
+export class LsbCodec implements StegoCodec {
+  readonly name = 'lsb';
+  private readonly plan: EmbedPlan;
+  private readonly framing: Framing;
+
+  constructor(options: LsbOptions = {}) {
+    const masks = options.channelMasks ?? [1, 1, 1];
+    validateMasks(masks);
+    this.plan = buildPlan(masks);
+    this.framing = options.framing ?? Framing.FULL;
+  }
+
+  /** Usable payload capacity of `image`, in bytes, net of the framing header. */
+  capacity(image: PixelBuffer): number {
+    return Math.max(0, this.storableBytes(image) - headerSize(this.framing));
+  }
+
+  async encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
+    assertValidPixelBuffer(image);
+
+    const available = this.capacity(image);
+    if (payload.length > available) {
+      throw new CapacityExceededError(payload.length, available);
+    }
+
+    // Copy first: the caller's buffer is never mutated, and copying the whole
+    // array preserves the alpha bytes byte-exact for free.
+    const data = new Uint8ClampedArray(image.data);
+    embedBytes(data, image.channels, this.plan, addFraming(payload, this.framing));
+
+    return { ...image, data };
+  }
+
+  async decode(image: PixelBuffer): Promise<Payload> {
+    assertValidPixelBuffer(image);
+
+    const framing = this.framing;
+    const storable = this.storableBytes(image);
+
+    if (framing === Framing.RAW) {
+      // No length is embedded, so every selected plane is returned verbatim.
+      return extractBytes(image.data, image.channels, this.plan, 0, storable);
+    }
+
+    const header = headerSize(framing);
+    if (storable < header) {
+      throw new MalformedStegoError('image too small to contain a header');
+    }
+
+    const headerBytes = extractBytes(image.data, image.channels, this.plan, 0, header);
+    const length = readFramedLength(headerBytes, framing);
+    if (length > storable - header) {
+      throw new MalformedStegoError('declared payload length is out of range');
+    }
+
+    return extractBytes(image.data, image.channels, this.plan, header, length);
+  }
+
+  /** Total bytes embeddable in `image` across all selected planes, before framing. */
+  private storableBytes(image: PixelBuffer): number {
+    const slotsPerPixel = this.plan.slotChannel.length;
+    return Math.floor((image.width * image.height * slotsPerPixel) / 8);
+  }
+}
+
+/** Validate the three per-channel masks: integers in [0, 255], at least one plane selected. */
+function validateMasks(masks: readonly [number, number, number]): void {
+  if (masks.length !== 3) {
+    throw new RangeError('channelMasks must have exactly 3 entries (R, G, B)');
+  }
+  let anySelected = false;
+  for (const mask of masks) {
+    if (!Number.isInteger(mask) || mask < 0 || mask > MAX_MASK) {
+      throw new RangeError(`each channel mask must be an integer in [0, 255], got ${mask}`);
+    }
+    if (mask !== 0) {
+      anySelected = true;
+    }
+  }
+  if (!anySelected) {
+    throw new RangeError('at least one channel mask must select a bit-plane');
+  }
+}
+
+/**
+ * Expand the per-channel masks into per-pixel bit slots: for each pixel, red's
+ * selected planes first, then green's, then blue's, each in ascending bit order.
+ */
+function buildPlan(masks: readonly [number, number, number]): EmbedPlan {
+  const slotChannel: number[] = [];
+  const slotPlane: number[] = [];
+  for (let channel = 0; channel < RGB_CHANNELS; channel++) {
+    const mask = masks[channel]!;
+    for (let plane = 0; plane < 8; plane++) {
+      if ((mask >> plane) & 1) {
+        slotChannel.push(channel);
+        slotPlane.push(plane);
+      }
+    }
+  }
+  return { slotChannel, slotPlane };
+}
+
+/**
+ * Embed `bytesToEmbed` into the plan's per-pixel bit slots — one byte at a time,
+ * most-significant bit first. Walks the slot sequence (see {@link EmbedPlan}):
+ * `slot` and `pixelByteOffset` are advanced incrementally, rolling to the next
+ * pixel once the current pixel's slots are full, so the hot loop needs no
+ * per-bit division or modulo.
+ */
+function embedBytes(
+  data: Uint8ClampedArray,
+  imageChannels: number,
+  plan: EmbedPlan,
+  bytesToEmbed: Uint8Array,
+): void {
+  const slotsPerPixel = plan.slotChannel.length;
+  let slot = 0; // current slot (cup) within the pixel
+  let pixelByteOffset = 0; // byte offset of the current pixel's first channel
+
+  for (let k = 0; k < bytesToEmbed.length; k++) {
+    const byte = bytesToEmbed[k]!;
+    for (let b = 7; b >= 0; b--) {
+      const value = (byte >> b) & 1;
+      const plane = plan.slotPlane[slot]!;
+      // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
+      // These are byte offsets, not bits — the bit inside the byte is chosen by `plane`.
+      const offset = pixelByteOffset + plan.slotChannel[slot]!;
+      // Write `value` (0 or 1) into bit-plane `plane` of this byte, leaving the
+      // other seven bits untouched. This is a "clear-then-set":
+      //
+      //   1 << plane             a mask with only the target bit set
+      //                            (plane 2  ->  0b00000100)
+      //   ~(1 << plane) & 0xff   that inverted, kept to one byte: every bit
+      //                            EXCEPT the target  (->  0b11111011)
+      //   data[offset] & <that>  zeroes the target bit, preserves the other 7
+      //   value << plane         our bit shifted up to the target position
+      //   <cleared> | <that>     ORs it in, so the target bit becomes `value`
+      //
+      // Clearing first is required: OR alone can only turn a bit ON (to 1); it
+      // could never bring a previously-1 bit back down to 0.
+      data[offset] = (data[offset]! & (~(1 << plane) & 0xff)) | (value << plane);
+      if (++slot === slotsPerPixel) {
+        slot = 0;
+        pixelByteOffset += imageChannels;
+      }
+    }
+  }
+}
+
+/**
+ * Extract `count` bytes starting at byte `startByte` of the embedded stream —
+ * one byte at a time, most-significant bit first. The exact inverse of
+ * {@link embedBytes}, walking the same slot sequence; its starting position is
+ * derived once from `startByte`, not per bit.
+ */
+function extractBytes(
+  data: Uint8ClampedArray,
+  imageChannels: number,
+  plan: EmbedPlan,
+  startByte: number,
+  count: number,
+): Uint8Array {
+  const slotsPerPixel = plan.slotChannel.length;
+  const out = new Uint8Array(count);
+
+  const startBit = startByte * 8;
+  let slot = startBit % slotsPerPixel;
+  let pixelByteOffset = Math.floor(startBit / slotsPerPixel) * imageChannels;
+
+  for (let j = 0; j < count; j++) {
+    let byte = 0;
+    for (let b = 7; b >= 0; b--) {
+      const plane = plan.slotPlane[slot]!;
+      // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
+      // These are byte offsets, not bits — the bit inside the byte is chosen by `plane`.
+      const offset = pixelByteOffset + plan.slotChannel[slot]!;
+      byte |= ((data[offset]! >> plane) & 1) << b;
+      if (++slot === slotsPerPixel) {
+        slot = 0;
+        pixelByteOffset += imageChannels;
+      }
+    }
+    out[j] = byte;
+  }
+
+  return out;
+}
