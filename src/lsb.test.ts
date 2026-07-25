@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createPixelBuffer, type ChannelCount, type PixelBuffer } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
-import { Framing } from './framing';
+import { Framing, HEADER_SIZES } from './framing';
 import { LsbCodec } from './lsb';
 
 function toBytes(text: string): Uint8Array {
@@ -76,9 +76,15 @@ describe('LsbCodec', () => {
 
     it('capacity reflects the header overhead of each framing', () => {
       const image = carrier(8, 8); // default masks -> 3 bits/pixel -> 24 storable bytes
-      expect(new LsbCodec({ framing: Framing.FULL }).capacity(image)).toBe(24 - 7);
-      expect(new LsbCodec({ framing: Framing.LENGTH }).capacity(image)).toBe(24 - 4);
-      expect(new LsbCodec({ framing: Framing.RAW }).capacity(image)).toBe(24);
+      expect(new LsbCodec({ framing: Framing.FULL }).capacity(image)).toBe(
+        24 - HEADER_SIZES[Framing.FULL],
+      );
+      expect(new LsbCodec({ framing: Framing.LENGTH }).capacity(image)).toBe(
+        24 - HEADER_SIZES[Framing.LENGTH],
+      );
+      expect(new LsbCodec({ framing: Framing.RAW }).capacity(image)).toBe(
+        24 - HEADER_SIZES[Framing.RAW],
+      );
     });
 
     it('accepts the equivalent string literal (string-friendly public API)', async () => {
@@ -110,11 +116,21 @@ describe('LsbCodec', () => {
 
     it('capacity is the total selected planes per pixel', () => {
       const image = carrier(8, 8); // 64 pixels, full framing (7-byte header)
-      expect(new LsbCodec({ channelMasks: [1, 1, 1] }).capacity(image)).toBe(24 - 7); // 3 bits/px
-      expect(new LsbCodec({ channelMasks: [1, 2, 3] }).capacity(image)).toBe(32 - 7); // 4 bits/px
-      expect(new LsbCodec({ channelMasks: [3, 3, 3] }).capacity(image)).toBe(48 - 7); // 6 bits/px
-      expect(new LsbCodec({ channelMasks: [255, 255, 255] }).capacity(image)).toBe(192 - 7); // 24 bits/px
-      expect(new LsbCodec({ channelMasks: [7, 0, 0] }).capacity(image)).toBe(24 - 7); // 3 bits/px, red only
+      expect(new LsbCodec({ channelMasks: [1, 1, 1] }).capacity(image)).toBe(
+        24 - HEADER_SIZES[Framing.FULL],
+      ); // 3 bits/px
+      expect(new LsbCodec({ channelMasks: [1, 2, 3] }).capacity(image)).toBe(
+        32 - HEADER_SIZES[Framing.FULL],
+      ); // 4 bits/px
+      expect(new LsbCodec({ channelMasks: [3, 3, 3] }).capacity(image)).toBe(
+        48 - HEADER_SIZES[Framing.FULL],
+      ); // 6 bits/px
+      expect(new LsbCodec({ channelMasks: [255, 255, 255] }).capacity(image)).toBe(
+        192 - HEADER_SIZES[Framing.FULL],
+      ); // 24 bits/px
+      expect(new LsbCodec({ channelMasks: [7, 0, 0] }).capacity(image)).toBe(
+        24 - HEADER_SIZES[Framing.FULL],
+      ); // 3 bits/px, red only
     });
 
     it('touches only the selected planes of each channel and leaves alpha byte-exact', async () => {
@@ -197,5 +213,13 @@ describe('LsbCodec', () => {
     const message = toBytes('stateless');
     const stego = await new LsbCodec().encode(carrier(16, 16), message);
     expect(await new LsbCodec().decode(stego)).toEqual(message);
+  });
+});
+
+describe('framing header sizes (wire format)', () => {
+  it('pins the byte size of each framing header', () => {
+    expect(HEADER_SIZES[Framing.FULL]).toBe(7); // magic(2) + version(1) + length(4)
+    expect(HEADER_SIZES[Framing.LENGTH]).toBe(4); // length(4)
+    expect(HEADER_SIZES[Framing.RAW]).toBe(0);
   });
 });

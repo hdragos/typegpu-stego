@@ -42,40 +42,40 @@ export type Framing = (typeof Framing)[keyof typeof Framing];
 /** Framing modes that carry a length header (everything except {@link Framing.RAW}). */
 type LengthBearingFraming = Exclude<Framing, typeof Framing.RAW>;
 
+// Header field sizes, in bytes.
+const MAGIC_BYTES = 2; // the two-byte "ST" marker
+const VERSION_BYTES = 1; // format version
+const LENGTH_BYTES = 4; // payload length, big-endian uint32
+
+// Field offsets within the FULL header, derived from the sizes above so the
+// writer (addFraming) and reader (readFramedLength) can never drift apart.
+const VERSION_OFFSET = MAGIC_BYTES; // 2
+const LENGTH_OFFSET = MAGIC_BYTES + VERSION_BYTES; // 3
+
 const MAGIC_0 = 0x53; // 'S'
 const MAGIC_1 = 0x54; // 'T'
 const FORMAT_VERSION = 1;
 
-const LENGTH_BYTES = 4;
-const FULL_HEADER_BYTES = 2 /* magic */ + 1 /* version */ + LENGTH_BYTES;
-
-/** Number of header bytes a given framing prepends to the payload. */
-export function headerSize(framing: Framing): number {
-  switch (framing) {
-    case Framing.FULL:
-      return FULL_HEADER_BYTES;
-    case Framing.LENGTH:
-      return LENGTH_BYTES;
-    case Framing.RAW:
-      return 0;
-  }
-}
+/** Number of header bytes each framing mode prepends to the payload. */
+export const HEADER_SIZES: Readonly<Record<Framing, number>> = {
+  [Framing.FULL]: MAGIC_BYTES + VERSION_BYTES + LENGTH_BYTES,
+  [Framing.LENGTH]: LENGTH_BYTES,
+  [Framing.RAW]: 0,
+};
 
 /** Prepend the framing header to `payload`, producing the byte stream to embed. */
 export function addFraming(payload: Uint8Array, framing: Framing): Uint8Array {
-  const stream = new Uint8Array(headerSize(framing) + payload.length);
+  const headerBytes = HEADER_SIZES[framing];
+  const stream = new Uint8Array(headerBytes + payload.length);
   if (framing === Framing.FULL) {
     stream[0] = MAGIC_0;
     stream[1] = MAGIC_1;
-    stream[2] = FORMAT_VERSION;
-    writeUint32BE(stream, 3, payload.length);
-    stream.set(payload, FULL_HEADER_BYTES);
+    stream[VERSION_OFFSET] = FORMAT_VERSION;
+    writeUint32BE(stream, LENGTH_OFFSET, payload.length);
   } else if (framing === Framing.LENGTH) {
     writeUint32BE(stream, 0, payload.length);
-    stream.set(payload, LENGTH_BYTES);
-  } else {
-    stream.set(payload, 0);
   }
+  stream.set(payload, headerBytes);
   return stream;
 }
 
@@ -90,10 +90,10 @@ export function readFramedLength(header: Uint8Array, framing: LengthBearingFrami
     if (header[0] !== MAGIC_0 || header[1] !== MAGIC_1) {
       throw new MalformedStegoError();
     }
-    if (header[2] !== FORMAT_VERSION) {
-      throw new MalformedStegoError(`unsupported format version ${header[2]}`);
+    if (header[VERSION_OFFSET] !== FORMAT_VERSION) {
+      throw new MalformedStegoError(`unsupported format version ${header[VERSION_OFFSET]}`);
     }
-    return readUint32BE(header, 3);
+    return readUint32BE(header, LENGTH_OFFSET);
   }
   return readUint32BE(header, 0);
 }

@@ -1,11 +1,11 @@
-import { assertValidPixelBuffer, type PixelBuffer } from './pixel-buffer';
+import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCodec } from './codec';
-import { addFraming, headerSize, readFramedLength, Framing } from './framing';
+import { addFraming, HEADER_SIZES, readFramedLength, Framing } from './framing';
 
-/** Number of colour channels (R, G, B) that can carry data; alpha is skipped. */
-const RGB_CHANNELS = 3;
-/** Eight bit-planes per byte, so a valid per-channel mask is in [0, 255]. */
-const MAX_MASK = 0xff;
+/** Bits (and therefore bit-planes) in a byte. */
+const BITS_PER_BYTE = 8;
+/** Largest valid per-channel mask: every one of the byte's bit-planes selected. */
+const MAX_MASK = (1 << BITS_PER_BYTE) - 1;
 
 /** Configuration for {@link LsbCodec}. Every field has a sensible default. */
 export interface LsbOptions {
@@ -92,7 +92,7 @@ export class LsbCodec implements StegoCodec {
 
   /** Usable payload capacity of `image`, in bytes, net of the framing header. */
   capacity(image: PixelBuffer): number {
-    return Math.max(0, this.storableBytes(image) - headerSize(this.framing));
+    return Math.max(0, this.storableBytes(image) - HEADER_SIZES[this.framing]);
   }
 
   async encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
@@ -122,7 +122,7 @@ export class LsbCodec implements StegoCodec {
       return extractBytes(image.data, image.channels, this.plan, 0, storable);
     }
 
-    const header = headerSize(framing);
+    const header = HEADER_SIZES[framing];
     if (storable < header) {
       throw new MalformedStegoError('image too small to contain a header');
     }
@@ -139,14 +139,14 @@ export class LsbCodec implements StegoCodec {
   /** Total bytes embeddable in `image` across all selected planes, before framing. */
   private storableBytes(image: PixelBuffer): number {
     const slotsPerPixel = this.plan.slotChannel.length;
-    return Math.floor((image.width * image.height * slotsPerPixel) / 8);
+    return Math.floor((image.width * image.height * slotsPerPixel) / BITS_PER_BYTE);
   }
 }
 
 /** Validate the three per-channel masks: integers in [0, 255], at least one plane selected. */
 function validateMasks(masks: readonly [number, number, number]): void {
-  if (masks.length !== 3) {
-    throw new RangeError('channelMasks must have exactly 3 entries (R, G, B)');
+  if (masks.length !== EMBEDDABLE_CHANNELS) {
+    throw new RangeError(`channelMasks must have exactly ${EMBEDDABLE_CHANNELS} entries (R, G, B)`);
   }
   let anySelected = false;
   for (const mask of masks) {
@@ -169,9 +169,9 @@ function validateMasks(masks: readonly [number, number, number]): void {
 function buildPlan(masks: readonly [number, number, number]): EmbedPlan {
   const slotChannel: number[] = [];
   const slotPlane: number[] = [];
-  for (let channel = 0; channel < RGB_CHANNELS; channel++) {
+  for (let channel = 0; channel < EMBEDDABLE_CHANNELS; channel++) {
     const mask = masks[channel]!;
-    for (let plane = 0; plane < 8; plane++) {
+    for (let plane = 0; plane < BITS_PER_BYTE; plane++) {
       if ((mask >> plane) & 1) {
         slotChannel.push(channel);
         slotPlane.push(plane);
@@ -200,7 +200,7 @@ function embedBytes(
 
   for (let k = 0; k < bytesToEmbed.length; k++) {
     const byte = bytesToEmbed[k]!;
-    for (let b = 7; b >= 0; b--) {
+    for (let b = BITS_PER_BYTE - 1; b >= 0; b--) {
       const value = (byte >> b) & 1;
       const plane = plan.slotPlane[slot]!;
       // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
@@ -244,13 +244,13 @@ function extractBytes(
   const slotsPerPixel = plan.slotChannel.length;
   const out = new Uint8Array(count);
 
-  const startBit = startByte * 8;
+  const startBit = startByte * BITS_PER_BYTE;
   let slot = startBit % slotsPerPixel;
   let pixelByteOffset = Math.floor(startBit / slotsPerPixel) * imageChannels;
 
   for (let j = 0; j < count; j++) {
     let byte = 0;
-    for (let b = 7; b >= 0; b--) {
+    for (let b = BITS_PER_BYTE - 1; b >= 0; b--) {
       const plane = plan.slotPlane[slot]!;
       // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
       // These are byte offsets, not bits — the bit inside the byte is chosen by `plane`.
