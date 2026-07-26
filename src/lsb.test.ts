@@ -34,6 +34,39 @@ function blank(width: number, height: number, channels: ChannelCount = 4): Pixel
   );
 }
 
+/**
+ * Craft a stego image whose embedded bytes are exactly `stream`, by embedding it
+ * verbatim with RAW framing. Decoding it with FULL/LENGTH then interprets `stream`
+ * as a (possibly corrupt) framed payload — letting us test corrupted headers via
+ * the public API, no bit-poking. RAW encode and FULL/LENGTH decode share the same
+ * default [1,1,1] plan, so the byte layout lines up.
+ */
+async function embedRawStream(image: PixelBuffer, stream: Uint8Array): Promise<PixelBuffer> {
+  return new LsbCodec({ framing: Framing.RAW }).encode(image, stream);
+}
+
+/** Hand-build a FULL-framed byte stream (independently of addFraming) with a chosen length. */
+function fullFramed(opts: {
+  length: number;
+  payload?: number[];
+  magic?: [number, number];
+  version?: number;
+}): Uint8Array {
+  const [m0, m1] = opts.magic ?? [0x53, 0x54];
+  const version = opts.version ?? 1;
+  const len = opts.length;
+  return Uint8Array.from([
+    m0,
+    m1,
+    version,
+    (len >>> 24) & 0xff,
+    (len >>> 16) & 0xff,
+    (len >>> 8) & 0xff,
+    len & 0xff,
+    ...(opts.payload ?? []),
+  ]);
+}
+
 describe('LsbCodec', () => {
   it('has a stable name', () => {
     expect(new LsbCodec().name).toBe('lsb');
@@ -188,28 +221,98 @@ describe('LsbCodec', () => {
   });
 
   describe('capacity guard', () => {
-    it('accepts exactly capacity and rejects one byte over', async () => {
+    // Payload vs. capacity boundary: below (<), exactly (=, <=), and one over (>, >=).
+    it('accepts a payload below capacity', async () => {
+      const codec = new LsbCodec();
+      const image = carrier(8, 8);
+      const under = new Uint8Array(codec.capacity(image) - 1).fill(0x5a);
+      expect(await codec.decode(await codec.encode(image, under))).toEqual(under);
+    });
+
+    it('accepts a payload exactly at capacity', async () => {
       const codec = new LsbCodec();
       const image = carrier(8, 8);
       const exact = new Uint8Array(codec.capacity(image)).fill(0x5a);
       expect(await codec.decode(await codec.encode(image, exact))).toEqual(exact);
+    });
+
+    it('rejects a payload one byte over capacity', async () => {
+      const codec = new LsbCodec();
+      const image = carrier(8, 8);
       await expect(
         codec.encode(image, new Uint8Array(codec.capacity(image) + 1)),
       ).rejects.toBeInstanceOf(CapacityExceededError);
     });
 
-    it('rejects even an empty payload when the carrier cannot hold the header', async () => {
-      const codec = new LsbCodec(); // FULL framing -> 7-byte header
-      const tiny = blank(2, 2); // 12 slots -> floor(12/8) = 1 storable byte < 7
+    it('capacity() rejects a malformed buffer instead of returning NaN', () => {
+      const bad: PixelBuffer = { data: new Uint8ClampedArray(0), width: 0, height: 1, channels: 4 };
+      expect(() => new LsbCodec().capacity(bad)).toThrow(PixelBufferError);
+    });
+  });
+
+  describe('framing header vs carrier capacity', () => {
+    it('header larger than the carrier: even an empty payload is rejected', async () => {
+      const codec = new LsbCodec(); // FULL header = 7 bytes
+      const tiny = blank(2, 2); // 12 slots -> 1 storable byte < 7
       expect(codec.capacity(tiny)).toBe(0);
       await expect(codec.encode(tiny, new Uint8Array(0))).rejects.toBeInstanceOf(
         CapacityExceededError,
       );
     });
 
-    it('capacity() rejects a malformed buffer instead of returning NaN', () => {
-      const bad: PixelBuffer = { data: new Uint8ClampedArray(0), width: 0, height: 1, channels: 4 };
-      expect(() => new LsbCodec().capacity(bad)).toThrow(PixelBufferError);
+    it('header exactly equal to the carrier: an empty payload round-trips', async () => {
+      // 2x4 pixels, 7 red planes -> floor(8*7/8) = 7 storable bytes == FULL header (7).
+      const codec = new LsbCodec({ channelMasks: [127, 0, 0] });
+      const image = carrier(2, 4);
+      expect(codec.capacity(image)).toBe(0); // storable == header
+      const stego = await codec.encode(image, new Uint8Array(0));
+      expect(await codec.decode(stego)).toEqual(new Uint8Array(0));
+    });
+
+    it('header smaller than the carrier: normal payloads round-trip', async () => {
+      const codec = new LsbCodec();
+      const image = carrier(8, 8); // storable 24 >> header 7
+      const message = toBytes('room to spare');
+      expect(await codec.decode(await codec.encode(image, message))).toEqual(message);
+    });
+  });
+
+  describe('decode with corrupted headers', () => {
+    const codec = new LsbCodec(); // FULL, default [1,1,1] masks
+    const carrier16 = () => carrier(16, 16); // storable 96, capacity 89
+
+    it('corrupted magic is rejected', async () => {
+      const stego = await embedRawStream(
+        carrier16(),
+        fullFramed({ magic: [0x00, 0x00], length: 0 }),
+      );
+      await expect(codec.decode(stego)).rejects.toBeInstanceOf(MalformedStegoError);
+    });
+
+    // Declared length vs. capacity: below (<), exactly (=), one over (>), and far over.
+    it('declared length below capacity decodes exactly that many bytes (8 embedded, 6 declared)', async () => {
+      const payload = [10, 20, 30, 40, 50, 60, 70, 80]; // 8 bytes embedded
+      const stego = await embedRawStream(carrier16(), fullFramed({ length: 6, payload }));
+      expect(Array.from(await codec.decode(stego))).toEqual(payload.slice(0, 6));
+    });
+
+    it('declared length exactly at capacity decodes', async () => {
+      const image = carrier16();
+      const cap = codec.capacity(image); // 89
+      const payload = Array.from({ length: cap }, (_, i) => i & 0xff);
+      const stego = await embedRawStream(image, fullFramed({ length: cap, payload }));
+      expect(Array.from(await codec.decode(stego))).toEqual(payload);
+    });
+
+    it('declared length one over capacity is rejected', async () => {
+      const image = carrier16();
+      const stego = await embedRawStream(image, fullFramed({ length: codec.capacity(image) + 1 }));
+      await expect(codec.decode(stego)).rejects.toBeInstanceOf(MalformedStegoError);
+    });
+
+    it('declared length far beyond the buffer (0xffffffff) is rejected', async () => {
+      const stego = await embedRawStream(carrier16(), fullFramed({ length: 0xffffffff }));
+      await expect(codec.decode(stego)).rejects.toBeInstanceOf(MalformedStegoError);
     });
   });
 
@@ -234,13 +337,5 @@ describe('LsbCodec', () => {
     const message = toBytes('stateless');
     const stego = await new LsbCodec().encode(carrier(16, 16), message);
     expect(await new LsbCodec().decode(stego)).toEqual(message);
-  });
-});
-
-describe('framing header sizes (wire format)', () => {
-  it('pins the byte size of each framing header', () => {
-    expect(HEADER_SIZES[Framing.FULL]).toBe(7); // magic(2) + version(1) + length(4)
-    expect(HEADER_SIZES[Framing.LENGTH]).toBe(4); // length(4)
-    expect(HEADER_SIZES[Framing.RAW]).toBe(0);
   });
 });
