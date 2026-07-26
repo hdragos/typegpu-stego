@@ -190,6 +190,15 @@ describe('LsbCodec', () => {
         codec.encode(image, new Uint8Array(codec.capacity(image) + 1)),
       ).rejects.toBeInstanceOf(CapacityExceededError);
     });
+
+    it('rejects even an empty payload when the carrier cannot hold the header', async () => {
+      const codec = new LsbCodec(); // FULL framing -> 7-byte header
+      const tiny = blank(2, 2); // 12 slots -> floor(12/8) = 1 storable byte < 7
+      expect(codec.capacity(tiny)).toBe(0);
+      await expect(codec.encode(tiny, new Uint8Array(0))).rejects.toBeInstanceOf(
+        CapacityExceededError,
+      );
+    });
   });
 
   describe('decode robustness', () => {

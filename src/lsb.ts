@@ -98,15 +98,20 @@ export class LsbCodec implements StegoCodec {
   async encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
     assertValidPixelBuffer(image);
 
-    const available = this.capacity(image);
-    if (payload.length > available) {
-      throw new CapacityExceededError(payload.length, available);
+    // The full framed stream (header + payload) must fit in the carrier, not
+    // just the payload. Checking the stream — rather than `payload.length` vs.
+    // `capacity()` — also rejects carriers too small to hold even the header,
+    // which `capacity()` clamps to 0 and would otherwise let an empty payload
+    // slip through (mirrors decode's `storable < header` guard).
+    const stream = addFraming(payload, this.framing);
+    if (stream.length > this.storableBytes(image)) {
+      throw new CapacityExceededError(payload.length, this.capacity(image));
     }
 
     // Copy first: the caller's buffer is never mutated, and copying the whole
     // array preserves the alpha bytes byte-exact for free.
     const data = new Uint8ClampedArray(image.data);
-    embedBytes(data, image.channels, this.plan, addFraming(payload, this.framing));
+    embedBytes(data, image.channels, this.plan, stream);
 
     return { ...image, data };
   }
