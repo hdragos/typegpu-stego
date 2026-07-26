@@ -23,8 +23,13 @@ export interface LsbOptions {
    * Capacity is the total number of selected planes across the three channels
    * (per pixel). A mask of `0` leaves that channel entirely alone; at least one
    * plane must be selected overall. Encoding and decoding must use the same masks.
+   *
+   * Typed as `readonly number[]` rather than a fixed 3-tuple, and required to
+   * have exactly `EMBEDDABLE_CHANNELS` entries (currently 3 — one per embeddable
+   * channel), checked at construction. The runtime length check is the single
+   * source of truth, so the arity stays in lockstep with `EMBEDDABLE_CHANNELS`.
    */
-  readonly channelMasks?: readonly [number, number, number];
+  readonly channelMasks?: readonly number[];
   /** How the payload is delimited in the embedded stream; see {@link Framing}. Default `Framing.FULL`. */
   readonly framing?: Framing;
 }
@@ -149,7 +154,7 @@ export class LsbCodec implements StegoCodec {
 }
 
 /** Validate the three per-channel masks: integers in [0, 255], at least one plane selected. */
-function validateMasks(masks: readonly [number, number, number]): void {
+function validateMasks(masks: readonly number[]): void {
   if (masks.length !== EMBEDDABLE_CHANNELS) {
     throw new RangeError(`channelMasks must have exactly ${EMBEDDABLE_CHANNELS} entries (R, G, B)`);
   }
@@ -171,7 +176,7 @@ function validateMasks(masks: readonly [number, number, number]): void {
  * Expand the per-channel masks into per-pixel bit slots: for each pixel, red's
  * selected planes first, then green's, then blue's, each in ascending bit order.
  */
-function buildPlan(masks: readonly [number, number, number]): EmbedPlan {
+function buildPlan(masks: readonly number[]): EmbedPlan {
   const slotChannel: number[] = [];
   const slotPlane: number[] = [];
   for (let channel = 0; channel < EMBEDDABLE_CHANNELS; channel++) {

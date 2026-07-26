@@ -170,9 +170,7 @@ describe('LsbCodec', () => {
     });
 
     it('rejects invalid masks at construction', () => {
-      expect(
-        () => new LsbCodec({ channelMasks: [1, 1] as unknown as [number, number, number] }),
-      ).toThrow(RangeError);
+      expect(() => new LsbCodec({ channelMasks: [1, 1] })).toThrow(RangeError);
       expect(() => new LsbCodec({ channelMasks: [0, 0, 0] })).toThrow(RangeError);
       expect(() => new LsbCodec({ channelMasks: [256, 1, 1] })).toThrow(RangeError);
       expect(() => new LsbCodec({ channelMasks: [-1, 1, 1] })).toThrow(RangeError);
