@@ -57,7 +57,15 @@ export interface Decoder {
  */
 export interface StegoCodec extends Encoder, Decoder {}
 
-/** Base type for every error thrown by a codec. */
+/**
+ * Base type for errors a codec raises while handling stego data — from
+ * `encode`/`decode` (see {@link CapacityExceededError}, {@link MalformedStegoError}).
+ *
+ * It is deliberately NOT a catch-all for every throw: argument/option validation
+ * uses native `RangeError`, and an invalid pixel buffer throws `PixelBufferError`
+ * — neither derives from `StegoError` (unifying them would make the lower-level
+ * pixel-buffer module depend on this one). Catch those separately if needed.
+ */
 export class StegoError extends Error {
   constructor(message: string) {
     super(message);

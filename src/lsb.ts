@@ -91,12 +91,22 @@ export class LsbCodec implements StegoCodec {
   constructor(options: LsbOptions = {}) {
     const masks = options.channelMasks ?? [1, 1, 1];
     validateMasks(masks);
+
+    const framing = options.framing ?? Framing.FULL;
+    const validFramings = Object.values(Framing);
+    if (!validFramings.includes(framing)) {
+      throw new RangeError(
+        `framing must be one of ${validFramings.join(', ')}; got ${String(framing)}`,
+      );
+    }
+
     this.plan = buildPlan(masks);
-    this.framing = options.framing ?? Framing.FULL;
+    this.framing = framing;
   }
 
   /** Usable payload capacity of `image`, in bytes, net of the framing header. */
   capacity(image: PixelBuffer): number {
+    assertValidPixelBuffer(image);
     return Math.max(0, this.storableBytes(image) - HEADER_SIZES[this.framing]);
   }
 

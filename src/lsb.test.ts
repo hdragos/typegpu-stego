@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createPixelBuffer, type ChannelCount, type PixelBuffer } from './pixel-buffer';
+import {
+  createPixelBuffer,
+  PixelBufferError,
+  type ChannelCount,
+  type PixelBuffer,
+} from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
 import { Framing, HEADER_SIZES } from './framing';
 import { LsbCodec } from './lsb';
@@ -91,6 +96,10 @@ describe('LsbCodec', () => {
       const codec = new LsbCodec({ framing: 'length' });
       const message = toBytes('string literal');
       expect(await codec.decode(await codec.encode(carrier(16, 16), message))).toEqual(message);
+    });
+
+    it('rejects an unknown framing mode at construction', () => {
+      expect(() => new LsbCodec({ framing: 'nope' as unknown as Framing })).toThrow(RangeError);
     });
   });
 
@@ -196,6 +205,11 @@ describe('LsbCodec', () => {
       await expect(codec.encode(tiny, new Uint8Array(0))).rejects.toBeInstanceOf(
         CapacityExceededError,
       );
+    });
+
+    it('capacity() rejects a malformed buffer instead of returning NaN', () => {
+      const bad: PixelBuffer = { data: new Uint8ClampedArray(0), width: 0, height: 1, channels: 4 };
+      expect(() => new LsbCodec().capacity(bad)).toThrow(PixelBufferError);
     });
   });
 
