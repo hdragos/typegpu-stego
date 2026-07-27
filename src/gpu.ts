@@ -46,18 +46,30 @@ export type GpuMode = (typeof GpuMode)[keyof typeof GpuMode];
 export type GpuPreference = GpuMode | GPUDevice;
 
 /**
+ * Read `navigator.gpu` through `globalThis` — the single place the structural cast
+ * lives (it is what lets the module compile without the DOM lib and behave the
+ * same in a browser and in polyfilled Node). Returns `undefined` when it is
+ * absent, or when *reading* it throws (e.g. a polyfill exposing `gpu` via a getter
+ * that throws), so all detection degrades to "no GPU" rather than propagating.
+ */
+function getGpu(): GPU | undefined {
+  try {
+    return (globalThis as { navigator?: { gpu?: GPU } }).navigator?.gpu;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Synchronously report whether the WebGPU API is *present* in this environment.
  *
  * This only checks that `navigator.gpu` exists — a cheap feature-detect that does
  * **not** guarantee a working adapter/device can actually be acquired (a machine
  * may expose the API yet have no compatible adapter). For that, use the
- * asynchronous {@link requestGpuDevice}. `navigator` is read through `globalThis`
- * with a narrow cast so this compiles without the DOM lib and behaves the same in
- * a browser and in (polyfilled) Node.
+ * asynchronous {@link requestGpuDevice}.
  */
 export function isWebGpuSupported(): boolean {
-  const nav = (globalThis as { navigator?: { gpu?: GPU } }).navigator;
-  return nav?.gpu != null;
+  return getGpu() != null;
 }
 
 /**
@@ -69,9 +81,8 @@ export function isWebGpuSupported(): boolean {
  * to fall back to the CPU backend; it is never surfaced as an error.
  */
 export async function requestGpuDevice(): Promise<GPUDevice | null> {
-  const nav = (globalThis as { navigator?: { gpu?: GPU } }).navigator;
-  const gpu = nav?.gpu;
-  if (!gpu) {
+  const gpu = getGpu();
+  if (gpu == null) {
     return null;
   }
   try {
@@ -104,6 +115,14 @@ export async function resolveGpuDevice(
   }
   if (preference === GpuMode.AUTO) {
     return requestGpuDevice();
+  }
+  // Only a genuine GPUDevice object is treated as injection; an unknown string
+  // (e.g. a mis-typed 'AUTO' from a plain-JS caller) must fail loudly rather than
+  // be handed back as a bogus "device".
+  if (typeof preference !== 'object' || preference === null) {
+    throw new RangeError(
+      `unknown GPU preference: ${String(preference)} (expected '${GpuMode.AUTO}', '${GpuMode.CPU}', or a GPUDevice)`,
+    );
   }
   return preference;
 }

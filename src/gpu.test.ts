@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GpuMode, isWebGpuSupported, requestGpuDevice, resolveGpuDevice } from './gpu';
+import {
+  GpuMode,
+  isWebGpuSupported,
+  requestGpuDevice,
+  resolveGpuDevice,
+  type GpuPreference,
+} from './gpu';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -19,6 +25,15 @@ describe('isWebGpuSupported', () => {
   it('is true when navigator.gpu is present', () => {
     vi.stubGlobal('navigator', { gpu: {} });
     expect(isWebGpuSupported()).toBe(true);
+  });
+
+  it('is false when reading navigator.gpu throws', () => {
+    vi.stubGlobal('navigator', {
+      get gpu() {
+        throw new Error('boom');
+      },
+    });
+    expect(isWebGpuSupported()).toBe(false);
   });
 });
 
@@ -51,6 +66,28 @@ describe('requestGpuDevice', () => {
     });
     expect(await requestGpuDevice()).toBe(device);
   });
+
+  it('returns null when requesting the device rejects', async () => {
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => {
+            throw new Error('device lost');
+          },
+        }),
+      },
+    });
+    expect(await requestGpuDevice()).toBeNull();
+  });
+
+  it('returns null when reading navigator.gpu throws', async () => {
+    vi.stubGlobal('navigator', {
+      get gpu() {
+        throw new Error('boom');
+      },
+    });
+    expect(await requestGpuDevice()).toBeNull();
+  });
 });
 
 describe('resolveGpuDevice', () => {
@@ -82,5 +119,34 @@ describe('resolveGpuDevice', () => {
 
   it('accepts the equivalent string literal (string-friendly public API)', async () => {
     expect(await resolveGpuDevice('cpu')).toBeNull();
+  });
+
+  it('accepts the auto string literal too', async () => {
+    vi.stubGlobal('navigator', {});
+    expect(await resolveGpuDevice('auto')).toBeNull();
+  });
+
+  it('throws RangeError on an unknown preference string', async () => {
+    await expect(resolveGpuDevice('AUTO' as unknown as GpuPreference)).rejects.toBeInstanceOf(
+      RangeError,
+    );
+    await expect(resolveGpuDevice('gpu' as unknown as GpuPreference)).rejects.toBeInstanceOf(
+      RangeError,
+    );
+  });
+
+  it('returns an injected device without detecting, even with a live navigator', async () => {
+    let requested = false;
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async () => {
+          requested = true;
+          return { requestDevice: async () => ({ label: 'detected' }) };
+        },
+      },
+    });
+    const injected = { label: 'injected' } as unknown as GPUDevice;
+    expect(await resolveGpuDevice(injected)).toBe(injected);
+    expect(requested).toBe(false);
   });
 });

@@ -4,12 +4,12 @@ Isomorphic TypeScript steganography library — runs in the browser and on the s
 
 ## Status
 
-Early scaffold — no algorithms implemented yet. See roadmap below.
+Early development — the LSB codec (CPU backend) is implemented; the GPU backends and PVD are next.
 
 ## Design
 
 - Operates on raw pixel buffers (`Uint8ClampedArray` + width/height), not image files — image decode/encode is left to the consumer. Lossless formats only (PNG/BMP); JPEG recompression destroys hidden data.
-- GPU acceleration is opportunistic and non-invasive: the library never depends on any native WebGPU binding. It detects `navigator.gpu` where available (native in-browser, or opt-in on servers if the consumer polyfills it) and also accepts an explicit `GPUDevice` injected by the caller. No GPU present falls back to a pure-TS CPU implementation automatically.
+- GPU acceleration is opportunistic and dependency-free, with automatic CPU fallback — see [GPU acceleration](#gpu-acceleration) below.
 
 ## GPU acceleration
 
@@ -64,19 +64,24 @@ Node has no built-in WebGPU. To use the GPU on a server you **opt in** by
 installing a WebGPU implementation yourself (for example a Dawn-based N-API
 package) — it is never a dependency of this library. Two ways to wire it up:
 
-1. **Polyfill the global** (mirrors the browser; simplest). Expose your
-   implementation's `GPU` object as `navigator.gpu` before using the library, and
-   `'auto'` detection then works exactly as in the browser:
+1. **Inject a device** (recommended; works on any Node version and is cleaner for
+   long-running / multi-tenant servers — no shared mutable global). Build a
+   `GPUDevice` yourself and pass it as the codec's `gpu` preference; the library
+   uses it directly and skips detection.
+
+2. **Polyfill the global** (mirrors the browser). Expose your implementation's
+   `GPU` object as `navigator.gpu` so `GpuMode.AUTO` detection works as in the
+   browser. Caveat: Node 21+ ships a **read-only** built-in `navigator`, so a plain
+   `globalThis.navigator.gpu = ...` assignment throws or no-ops there — define the
+   property explicitly instead:
 
    ```ts
    // pseudo-code — the polyfill package's API varies
-   (globalThis as { navigator?: { gpu?: unknown } }).navigator ??= {};
-   (globalThis as { navigator: { gpu?: unknown } }).navigator.gpu = createWebGpu();
+   Object.defineProperty(globalThis, 'navigator', {
+     value: { gpu: createWebGpu() },
+     configurable: true,
+   });
    ```
-
-2. **Inject a device** (cleaner for long-running / multi-tenant servers — avoids a
-   shared mutable global). Build a `GPUDevice` yourself and pass it as the codec's
-   `gpu` preference; the library uses it directly and skips detection.
 
 Either way, this library's own dependency tree stays free of anything
 GPU-native (`@webgpu/types` is a dev-only type dependency).
