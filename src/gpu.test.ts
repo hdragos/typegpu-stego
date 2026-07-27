@@ -88,6 +88,20 @@ describe('requestGpuDevice', () => {
     });
     expect(await requestGpuDevice()).toBeNull();
   });
+
+  it('requests a high-performance adapter', async () => {
+    let received: unknown;
+    vi.stubGlobal('navigator', {
+      gpu: {
+        requestAdapter: async (options: unknown) => {
+          received = options;
+          return { requestDevice: async () => ({ label: 'device' }) };
+        },
+      },
+    });
+    await requestGpuDevice();
+    expect(received).toEqual({ powerPreference: 'high-performance' });
+  });
 });
 
 describe('resolveGpuDevice', () => {

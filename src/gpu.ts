@@ -73,9 +73,18 @@ export function isWebGpuSupported(): boolean {
 }
 
 /**
+ * Power hint passed to `requestAdapter`: prefer the discrete / high-performance
+ * GPU. On a laptop with both integrated and discrete GPUs the UA default often
+ * returns the low-power integrated adapter, which would throttle the
+ * compute-heavy embed/extract work. Naming it keeps the value out of the call
+ * site; typed as `GPUPowerPreference` so only valid values compile.
+ */
+const ADAPTER_POWER_PREFERENCE: GPUPowerPreference = 'high-performance';
+
+/**
  * Attempt to acquire a GPU device, resolving to `null` if one is unavailable.
  *
- * Requests an adapter and then a device, returning `null` on **any** failure —
+ * Requests a high-performance adapter and then a device, returning `null` on **any** failure —
  * WebGPU absent, no compatible adapter (headless, locked-down, or unsupported
  * hardware), or a rejected/thrown request. A `null` result is the normal signal
  * to fall back to the CPU backend; it is never surfaced as an error.
@@ -86,7 +95,7 @@ export async function requestGpuDevice(): Promise<GPUDevice | null> {
     return null;
   }
   try {
-    const adapter = await gpu.requestAdapter();
+    const adapter = await gpu.requestAdapter({ powerPreference: ADAPTER_POWER_PREFERENCE });
     if (!adapter) {
       return null;
     }
