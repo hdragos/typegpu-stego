@@ -1,0 +1,232 @@
+import { describe, it, expect } from 'vitest';
+import tgpu from 'typegpu';
+import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-buffer';
+import { CapacityExceededError } from './codec';
+import { LsbCodec, buildPlan } from './lsb';
+import {
+  createLsbCodec,
+  GpuLsbCodec,
+  Backend,
+  blockSizing,
+  decodeBlockSizing,
+  packBytesToWords,
+  flattenPlan,
+  byteOfWord,
+  bitOfByte,
+  setBitPlane,
+  withByte,
+  kernels,
+  BYTES_PER_WORD,
+} from './lsb-gpu';
+
+/** A deterministic, non-uniform test image so bit changes are observable. */
+function makeImage(width: number, height: number, channels: ChannelCount): PixelBuffer {
+  const data = new Uint8ClampedArray(width * height * channels);
+  for (let i = 0; i < data.length; i++) {
+    data[i] = (i * 37 + 11) & 0xff;
+  }
+  return createPixelBuffer(data, width, height, channels);
+}
+
+/**
+ * A stand-in device. Node has no WebGPU, so this only exercises the "a device is
+ * present" branch of backend selection — never an actual dispatch.
+ */
+const fakeDevice = { label: 'fake-test-device' } as unknown as GPUDevice;
+
+const payload = new Uint8Array([0x53, 0x74, 0x65, 0x67, 0x6f, 0x21]); // "Stego!"
+
+describe('createLsbCodec', () => {
+  it('resolves to a CPU-only codec when the GPU is forced off', async () => {
+    const codec = await createLsbCodec({ gpu: 'cpu' });
+    expect(codec.hasGpu).toBe(false);
+    expect(codec.name).toBe('lsb');
+  });
+
+  it('has no device under auto detection in a non-WebGPU environment (Node)', async () => {
+    expect((await createLsbCodec()).hasGpu).toBe(false);
+  });
+});
+
+describe('backend selection', () => {
+  it('uses the CPU when there is no device, whatever the size', () => {
+    const codec = new GpuLsbCodec({}, null);
+    expect(codec.backendFor(makeImage(512, 512, 4))).toBe(Backend.CPU);
+  });
+
+  it('uses the CPU below the size threshold even with a device', () => {
+    const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
+    expect(codec.backendFor(makeImage(8, 8, 4))).toBe(Backend.CPU); // 256 bytes
+  });
+
+  it('selects the GPU at or above the threshold when a device is present', () => {
+    const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // exactly 1024
+    expect(codec.backendFor(makeImage(32, 32, 4))).toBe(Backend.GPU);
+  });
+});
+
+describe('CPU fallback parity', () => {
+  it('encode output is byte-identical to LsbCodec', async () => {
+    const carrierImage = makeImage(64, 64, 4);
+    const gpu = await createLsbCodec({ gpu: 'cpu' });
+    const encoded = await gpu.encode(carrierImage, payload);
+    expect(encoded.data).toEqual((await new LsbCodec().encode(carrierImage, payload)).data);
+  });
+
+  it('round-trips a payload', async () => {
+    const codec = await createLsbCodec({ gpu: 'cpu' });
+    const encoded = await codec.encode(makeImage(64, 64, 4), payload);
+    expect(await codec.decode(encoded)).toEqual(payload);
+  });
+
+  it('never mutates the input carrierImage', async () => {
+    const carrierImage = makeImage(16, 16, 4);
+    const before = carrierImage.data.slice();
+    await (await createLsbCodec({ gpu: 'cpu' })).encode(carrierImage, payload);
+    expect(carrierImage.data).toEqual(before);
+  });
+
+  it('rejects an over-capacity payload', async () => {
+    const codec = await createLsbCodec({ gpu: 'cpu' });
+    await expect(codec.encode(makeImage(2, 2, 4), new Uint8Array(64))).rejects.toBeInstanceOf(
+      CapacityExceededError,
+    );
+  });
+});
+
+describe('block sizing (the host-side divisions)', () => {
+  it('aligns RGBA to one word per pixel', () => {
+    expect(blockSizing(4)).toEqual({ wordsPerBlock: 1, pixelsPerBlock: 1 });
+  });
+
+  it('aligns RGB on the 12-byte least common multiple', () => {
+    expect(blockSizing(3)).toEqual({ wordsPerBlock: 3, pixelsPerBlock: 4 });
+  });
+
+  it('always spans a whole number of words and pixels', () => {
+    for (const channels of [3, 4] as const) {
+      const { wordsPerBlock, pixelsPerBlock } = blockSizing(channels);
+      expect(wordsPerBlock * BYTES_PER_WORD).toBe(pixelsPerBlock * channels);
+      expect(Number.isInteger(wordsPerBlock)).toBe(true);
+      expect(Number.isInteger(pixelsPerBlock)).toBe(true);
+    }
+  });
+
+  it('sizes decode blocks to fill whole output words', () => {
+    // Every slot count a plan can produce (1 bit .. all 8 planes of R, G and B).
+    for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {
+      const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
+      expect(pixelsPerBlock * slotsPerPixel).toBe(wordsPerBlock * 32);
+      expect(Number.isInteger(wordsPerBlock)).toBe(true);
+      expect(wordsPerBlock).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('packing helpers', () => {
+  it('pads up to a whole number of words', () => {
+    expect(packBytesToWords(new Uint8Array(0)).length).toBe(0);
+    expect(packBytesToWords(new Uint8Array(1)).length).toBe(1);
+    expect(packBytesToWords(new Uint8Array(4)).length).toBe(1);
+    expect(packBytesToWords(new Uint8Array(5)).length).toBe(2);
+  });
+
+  it('packs little-endian and zero-pads the tail', () => {
+    const words = packBytesToWords(new Uint8Array([1, 2, 3, 4, 5]));
+    expect(words[0]).toBe(0x04030201);
+    expect(words[1]).toBe(0x00000005);
+  });
+
+  it('flattenPlan interleaves channel and bit-plane per slot', () => {
+    // masks [1, 2, 3] -> slots R/bit0, G/bit1, B/bit0, B/bit1
+    expect(Array.from(flattenPlan(buildPlan([1, 2, 3])))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
+  });
+});
+
+describe('shared bit helpers (the kernel maths, run on the CPU)', () => {
+  it('byteOfWord extracts each sub-byte little-endian', () => {
+    const word = packBytesToWords(new Uint8Array([0xde, 0xad, 0xbe, 0xef]))[0]!;
+    expect([0, 1, 2, 3].map((i) => byteOfWord(word, i))).toEqual([0xde, 0xad, 0xbe, 0xef]);
+  });
+
+  it('bitOfByte reads bits most-significant first', () => {
+    // 0xde = 1101 1110
+    expect([0, 1, 2, 3, 4, 5, 6, 7].map((b) => bitOfByte(0xde, b))).toEqual([
+      1, 1, 0, 1, 1, 1, 1, 0,
+    ]);
+  });
+
+  it('setBitPlane sets and clears only the target plane', () => {
+    expect(setBitPlane(0b0000_0000, 0, 1)).toBe(0b0000_0001);
+    expect(setBitPlane(0b1111_1111, 0, 0)).toBe(0b1111_1110);
+    expect(setBitPlane(0b1010_1010, 2, 1)).toBe(0b1010_1110);
+    expect(setBitPlane(0b1010_1010, 7, 0)).toBe(0b0010_1010);
+  });
+
+  it('setBitPlane stays within a byte for every plane', () => {
+    for (let plane = 0; plane < 8; plane++) {
+      expect(setBitPlane(0xff, plane, 0)).toBeGreaterThanOrEqual(0);
+      expect(setBitPlane(0x00, plane, 1)).toBeLessThanOrEqual(0xff);
+    }
+  });
+
+  it('withByte replaces one sub-byte and leaves the rest', () => {
+    expect(withByte(0x00000000, 0, 0xab) >>> 0).toBe(0x000000ab);
+    expect(withByte(0xffffffff, 3, 0x00) >>> 0).toBe(0x00ffffff);
+    expect(withByte(0x11223344, 1, 0xff) >>> 0).toBe(0x1122ff44);
+  });
+
+  it('byteOfWord and withByte round-trip', () => {
+    let w = 0;
+    for (let sub = 0; sub < 4; sub++) {
+      w = withByte(w, sub, 0x10 + sub);
+    }
+    expect([0, 1, 2, 3].map((i) => byteOfWord(w, i))).toEqual([0x10, 0x11, 0x12, 0x13]);
+  });
+});
+
+describe('kernels compile to WGSL', () => {
+  // Resolving needs no device, so these run in CI: they prove the TypeScript
+  // kernels are expressible in TGSL and pin the properties that keep the shader
+  // correct, instead of discovering a break in the browser.
+  const encode = tgpu.resolve([kernels.encode]);
+  const decode = tgpu.resolve([kernels.decode]);
+
+  it('both kernels resolve to a compute entry point', () => {
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).toContain('@compute');
+      expect(wgsl).toContain('@workgroup_size(64)');
+    }
+  });
+
+  it('emits no floating-point conversion', () => {
+    // TGSL compiles `/` on u32 as f32 division, exact only to 2^24 — which byte
+    // offsets and bit indices exceed on large carriers. All division is done on
+    // the host, so no float should ever appear here.
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).not.toContain('f32');
+    }
+  });
+
+  it('keeps every index unsigned', () => {
+    // A stray i32 counter would force lossy i32(u32) casts on the params.
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).not.toContain('i32');
+    }
+  });
+
+  it('never passes a storage array to a helper by value', () => {
+    // WGSL cannot pass a runtime-sized array<u32> by value; helpers take scalars.
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).not.toContain('array<u32>,');
+    }
+  });
+
+  it('declares the carrier read-only and the output writable', () => {
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).toContain('var<storage, read> carrier');
+      expect(wgsl).toContain('var<storage, read_write> output');
+    }
+  });
+});

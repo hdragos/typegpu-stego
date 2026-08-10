@@ -1,0 +1,636 @@
+/**
+ * Least-significant-bit steganography — GPU backend (TypeGPU / WebGPU).
+ *
+ * This is "the CPU codec plus an optional GPU fast path": it reuses {@link LsbCodec}
+ * for capacity, framing-header parsing, and as the fallback, and moves only the
+ * per-block embed/extract loop onto the GPU. The backend is chosen per call — the
+ * GPU runs only when a device was acquired AND the carrier is large enough that the
+ * upload/dispatch/readback round-trip pays for itself; otherwise it transparently
+ * runs on the CPU and produces byte-identical output.
+ *
+ * The parallelization model is explained in `docs/gpu-parallelization.md`. Two
+ * properties of this implementation are load-bearing:
+ *
+ * 1. **Sole-writer blocks.** Each invocation owns a disjoint block of whole `u32`
+ *    words and is the only writer of those words, so concurrent read-modify-write
+ *    on a shared byte — the classic lost-update race — is impossible by
+ *    construction, with no atomics.
+ * 2. **No integer division in shader code.** TypeGPU compiles `/` on `u32` through
+ *    a float-restricted signature, i.e. as `f32` division, which is exact only up
+ *    to 2^24. Byte offsets and bit indices exceed that on precisely the large
+ *    carriers the GPU is for, so a naive port corrupts big images while passing
+ *    small-image tests. Every genuine division is therefore done on the host in
+ *    JS (exact), and the kernels use multiplication and power-of-two shifts only
+ *    (`>> 2`, `& 3`, `>> 3`, `& 7`), which are native integer ops.
+ *
+ * The kernels are written in TypeScript (TGSL) rather than as WGSL strings, so
+ * they are type-checked, share the library's real constants instead of re-typed
+ * literals, and — being plain functions — can be exercised from Node. See issue #5.
+ */
+import * as d from 'typegpu/data';
+import tgpu from 'typegpu';
+import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
+import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCodec } from './codec';
+import { addFraming, HEADER_SIZES, readFramedLength, Framing } from './framing';
+import { resolveGpuDevice, type GpuPreference } from './gpu';
+import {
+  LsbCodec,
+  buildPlan,
+  storableBytes,
+  extractBytes,
+  BITS_PER_BYTE,
+  DEFAULT_CHANNEL_MASKS,
+  type EmbedPlan,
+  type LsbOptions,
+} from './lsb';
+
+/** Bytes packed into one GPU word (`u32`). */
+export const BYTES_PER_WORD = 4;
+/** Bits in one GPU word — the alignment decode blocks are sized against. */
+const BITS_PER_WORD = BYTES_PER_WORD * BITS_PER_BYTE;
+/** Invocations per workgroup. */
+const WORKGROUP_SIZE = 64;
+
+/**
+ * Which backend actually ran an encode/decode, reported by
+ * {@link GpuLsbCodec.backendFor}. Named constants rather than bare strings (the
+ * same pattern as `Framing` / `GpuMode`).
+ */
+export const Backend = {
+  CPU: 'cpu',
+  GPU: 'gpu',
+} as const;
+
+/** One of the {@link Backend} values. */
+export type Backend = (typeof Backend)[keyof typeof Backend];
+
+/**
+ * Default carrier-size threshold, in bytes, below which encode/decode stay on the
+ * CPU even when a device is available. The GPU only wins once the parallel work
+ * outweighs the fixed upload+dispatch+readback overhead; a conservative starting
+ * heuristic, to be tuned with the benchmark. ~256 KiB is roughly a 256x256 RGBA image.
+ */
+export const DEFAULT_MIN_GPU_BYTES = 256 * 1024;
+
+/** Options for {@link createLsbCodec} / {@link GpuLsbCodec}. */
+export interface GpuLsbOptions extends LsbOptions {
+  /**
+   * How to obtain the GPU device: `'auto'` (default), `'cpu'`, or an injected
+   * `GPUDevice`. See {@link GpuPreference}.
+   */
+  readonly gpu?: GpuPreference;
+  /**
+   * Minimum carrier size, in bytes, before the GPU path is taken. Below this the
+   * codec runs on the CPU even with a device available. Default
+   * {@link DEFAULT_MIN_GPU_BYTES}.
+   */
+  readonly minGpuBytes?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Host-side block sizing — the only integer divisions, done in JS where exact
+// ---------------------------------------------------------------------------
+
+/** Greatest common divisor, for the least-common-multiple block sizing below. */
+function gcd(a: number, b: number): number {
+  while (b !== 0) {
+    [a, b] = [b, a % b];
+  }
+  return a;
+}
+
+/** How one embed invocation's block of work is laid out. */
+export interface BlockSizing {
+  /** Whole `u32` words the invocation exclusively owns. */
+  readonly wordsPerBlock: number;
+  /** Whole pixels those words span. */
+  readonly pixelsPerBlock: number;
+}
+
+/**
+ * Size the embed block so words and pixels both divide evenly into it.
+ *
+ * A `u32` word is 4 bytes and a pixel is 3 or 4, so the two only line up every
+ * `lcm(channels, 4)` bytes. Making that the unit of work is what removes integer
+ * division from the kernel: a block's first word and first pixel are both plain
+ * multiples of the invocation index.
+ *
+ * - RGBA (4): 4 bytes -> 1 word, 1 pixel.
+ * - RGB  (3): 12 bytes -> 3 words, 4 pixels.
+ */
+export function blockSizing(channels: number): BlockSizing {
+  const bytesPerBlock = (channels * BYTES_PER_WORD) / gcd(channels, BYTES_PER_WORD);
+  return {
+    wordsPerBlock: bytesPerBlock / BYTES_PER_WORD,
+    pixelsPerBlock: bytesPerBlock / channels,
+  };
+}
+
+/**
+ * Size the extract block so that the bits harvested from a whole number of pixels
+ * fill a whole number of output `u32` words — again so the kernel needs no division.
+ *
+ * One pixel yields `slotsPerPixel` bits, so a block of `p` pixels yields
+ * `p * slotsPerPixel` bits; choosing `p = 32 / gcd(slotsPerPixel, 32)` makes that
+ * `lcm(slotsPerPixel, 32)`, a whole number of 32-bit words.
+ */
+export function decodeBlockSizing(slotsPerPixel: number): BlockSizing {
+  const pixelsPerBlock = BITS_PER_WORD / gcd(slotsPerPixel, BITS_PER_WORD);
+  return {
+    wordsPerBlock: (pixelsPerBlock * slotsPerPixel) / BITS_PER_WORD,
+    pixelsPerBlock,
+  };
+}
+
+/**
+ * Copy `bytes` into a zero-padded `Uint32Array` so the GPU can view them as
+ * `array<u32>`. WebGPU stores `u32` little-endian, so byte `k` lands in word
+ * `k >> 2` at sub-byte `k & 3` — the shifts the kernels use.
+ */
+export function packBytesToWords(bytes: Uint8Array | Uint8ClampedArray): Uint32Array {
+  const words = new Uint32Array(Math.ceil(bytes.length / BYTES_PER_WORD));
+  new Uint8Array(words.buffer).set(bytes);
+  return words;
+}
+
+/**
+ * Flatten an {@link EmbedPlan} into `[channel0, plane0, channel1, plane1, ...]` for
+ * upload as a small `array<u32>`. The kernels read slot `s`'s channel at `2*s` and
+ * its bit-plane at `2*s + 1`.
+ */
+export function flattenPlan(plan: EmbedPlan): Uint32Array {
+  const flat = new Uint32Array(plan.slotChannel.length * 2);
+  for (let s = 0; s < plan.slotChannel.length; s++) {
+    flat[2 * s] = plan.slotChannel[s]!;
+    flat[2 * s + 1] = plan.slotPlane[s]!;
+  }
+  return flat;
+}
+
+// ---------------------------------------------------------------------------
+// Shared bit helpers — run on the CPU (plain calls) and on the GPU (TGSL)
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract sub-byte `subIndex` (0-3) from an already-loaded word. Little-endian, so
+ * byte `k` of a buffer lives in word `k >> 2` at sub-index `k & 3`.
+ *
+ * Helpers take **scalars, never storage arrays**: WGSL cannot pass a runtime-sized
+ * `array<u32>` to a function by value, so the kernels index the buffer and hand the
+ * loaded word down. The `'use gpu'` directive lets TypeGPU compile these to WGSL
+ * while they remain ordinary TypeScript, callable — and unit-testable — from Node.
+ */
+export function byteOfWord(word: number, subIndex: number): number {
+  'use gpu';
+  return (word >> (subIndex * BITS_PER_BYTE)) & 0xff;
+}
+
+/** Read bit `bitFromMsb` (0 = most significant) of a byte, as `embedBytes` writes them. */
+export function bitOfByte(byte: number, bitFromMsb: number): number {
+  'use gpu';
+  return (byte >> (7 - bitFromMsb)) & 1;
+}
+
+/**
+ * Write `bit` into bit-plane `plane` of `byte`, leaving the other seven bits alone:
+ * clear the target plane, then OR the bit in. Clearing first is required — OR alone
+ * can only turn a bit on. Masked to a byte so CPU and GPU agree (JS `~` yields a
+ * signed 32-bit value).
+ */
+export function setBitPlane(byte: number, plane: number, bit: number): number {
+  'use gpu';
+  return (byte & (~(1 << plane) & 0xff)) | (bit << plane);
+}
+
+/**
+ * Replace sub-byte `subIndex` (0-3) of `word` with `byte`. Note `>>>` is rejected by
+ * TypeGPU, so the result is left as JS's signed 32-bit value; the bit pattern is
+ * identical to the GPU's `u32`, and callers that need an unsigned number apply
+ * `>>> 0` themselves.
+ */
+export function withByte(word: number, subIndex: number, byte: number): number {
+  'use gpu';
+  const shift = subIndex * BITS_PER_BYTE;
+  return (word & ~(0xff << shift)) | (byte << shift);
+}
+
+// ---------------------------------------------------------------------------
+// GPU resources
+// ---------------------------------------------------------------------------
+
+/**
+ * Uniform parameters for both kernels. Everything here is precomputed on the host,
+ * including every value that would otherwise require a division in the shader.
+ */
+const Params = d.struct({
+  slotsPerPixel: d.u32,
+  carrierChannels: d.u32,
+  wordsPerBlock: d.u32,
+  pixelsPerBlock: d.u32,
+  /** encode: total bits in the framed stream. decode: total bits to harvest. */
+  totalBits: d.u32,
+  /** encode: carrier length in bytes. decode: payload length in bytes. */
+  totalBytes: d.u32,
+  /** Words in the output buffer — the bound the kernels clamp writes to. */
+  numWords: d.u32,
+  /** decode only: pixel and slot the first harvested bit lives in. */
+  startPixel: d.u32,
+  startSlot: d.u32,
+});
+
+/**
+ * Bindings for the embed kernel. Named entries replace hand-synced `@binding(n)`
+ * indices — the layout and the kernel cannot drift apart without a type error.
+ */
+const encodeLayout = tgpu.bindGroupLayout({
+  carrier: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
+  stream: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
+  plan: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
+  output: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'mutable' },
+  params: { uniform: Params },
+});
+
+/** Bindings for the extract kernel. */
+const decodeLayout = tgpu.bindGroupLayout({
+  carrier: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
+  plan: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
+  output: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'mutable' },
+  params: { uniform: Params },
+});
+
+/**
+ * Embed kernel — one invocation per aligned block (see {@link blockSizing}).
+ *
+ * The invocation first copies its block's words from the carrier to the output, then
+ * read-modify-writes only those words. Because blocks are disjoint and word-aligned,
+ * it is the sole writer of every word it touches, so no other invocation can
+ * interleave — the reason no atomics are needed. Alpha is never visited (the channel
+ * loop stops at `EMBEDDABLE_CHANNELS`), so it passes through byte-exact, and bytes
+ * whose bit index is past the stream keep their carrier value.
+ */
+const encodeKernel = tgpu['~unstable'].computeFn({
+  in: { gid: d.builtin.globalInvocationId },
+  workgroupSize: [WORKGROUP_SIZE],
+})((input) => {
+  const p = encodeLayout.$.params;
+  const block = input.gid.x;
+  const firstWord = block * p.wordsPerBlock;
+  const firstPixel = block * p.pixelsPerBlock;
+
+  // Copy this block's words through, so untouched bytes (alpha, and everything
+  // past the payload) keep their original values.
+  for (let lw = d.u32(0); lw < p.wordsPerBlock; lw++) {
+    const w = firstWord + lw;
+    if (w < p.numWords) {
+      encodeLayout.$.output[w] = encodeLayout.$.carrier[w]!;
+    }
+  }
+
+  // Walk this block's pixels and their embeddable channels. Both indices are
+  // multiplications off the block origin, so no division is ever needed. The
+  // channel loop stops before alpha, which is therefore never written.
+  for (let lp = d.u32(0); lp < p.pixelsPerBlock; lp++) {
+    for (let ch = d.u32(0); ch < d.u32(EMBEDDABLE_CHANNELS); ch++) {
+      const localByte = lp * p.carrierChannels + ch;
+      const globalByte = firstWord * d.u32(BYTES_PER_WORD) + localByte;
+      if (globalByte >= p.totalBytes) {
+        continue;
+      }
+      const wordIndex = firstWord + (localByte >> d.u32(2));
+      if (wordIndex >= p.numWords) {
+        continue;
+      }
+      const pixel = firstPixel + lp;
+
+      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByte & d.u32(3));
+      // Every slot targeting this channel contributes one payload bit.
+      for (let s = d.u32(0); s < p.slotsPerPixel; s++) {
+        if (encodeLayout.$.plan[d.u32(2) * s]! !== ch) {
+          continue;
+        }
+        const bitIndex = pixel * p.slotsPerPixel + s;
+        if (bitIndex >= p.totalBits) {
+          continue;
+        }
+        const streamByteIndex = bitIndex >> d.u32(3);
+        const streamByte = byteOfWord(
+          encodeLayout.$.stream[streamByteIndex >> d.u32(2)]!,
+          streamByteIndex & d.u32(3),
+        );
+        byte = setBitPlane(
+          byte,
+          encodeLayout.$.plan[d.u32(2) * s + d.u32(1)]!,
+          bitOfByte(streamByte, bitIndex & d.u32(7)),
+        );
+      }
+      encodeLayout.$.output[wordIndex] = withByte(
+        encodeLayout.$.output[wordIndex]!,
+        localByte & d.u32(3),
+        byte,
+      );
+    }
+  }
+});
+
+/**
+ * Extract kernel — one invocation per aligned output block (see
+ * {@link decodeBlockSizing}), sole writer of that block's output words.
+ *
+ * The host supplies the pixel/slot of the first harvested bit, so the invocation
+ * starts at `startPixel + block * pixelsPerBlock` (multiplication, no division) and
+ * walks the slot sequence forward, rolling to the next pixel when the current
+ * pixel's slots run out — the same cursor as `extractBytes` in `lsb.ts`.
+ */
+const decodeKernel = tgpu['~unstable'].computeFn({
+  in: { gid: d.builtin.globalInvocationId },
+  workgroupSize: [WORKGROUP_SIZE],
+})((input) => {
+  const p = decodeLayout.$.params;
+  const block = input.gid.x;
+  const firstWord = block * p.wordsPerBlock;
+
+  let pixel = p.startPixel + block * p.pixelsPerBlock;
+  let slot = p.startSlot;
+
+  for (let lw = d.u32(0); lw < p.wordsPerBlock; lw++) {
+    const wordIndex = firstWord + lw;
+    let word = d.u32(0);
+    for (let sub = d.u32(0); sub < d.u32(BYTES_PER_WORD); sub++) {
+      let byte = d.u32(0);
+      for (let b = d.u32(0); b < d.u32(BITS_PER_BYTE); b++) {
+        const channel = decodeLayout.$.plan[d.u32(2) * slot]!;
+        const plane = decodeLayout.$.plan[d.u32(2) * slot + d.u32(1)]!;
+        const carrierByteIndex = pixel * p.carrierChannels + channel;
+        const carrierByte = byteOfWord(
+          decodeLayout.$.carrier[carrierByteIndex >> d.u32(2)]!,
+          carrierByteIndex & d.u32(3),
+        );
+        // Most-significant bit first, mirroring how embedBytes wrote them.
+        byte = byte | (((carrierByte >> plane) & d.u32(1)) << (d.u32(7) - b));
+        slot = slot + d.u32(1);
+        if (slot >= p.slotsPerPixel) {
+          slot = d.u32(0);
+          pixel = pixel + d.u32(1);
+        }
+      }
+      word = withByte(word, sub, byte);
+    }
+    if (wordIndex < p.numWords) {
+      decodeLayout.$.output[wordIndex] = word;
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/** Embed `stream` into `carrierImage` on the GPU. */
+async function encodeOnGpu(
+  device: GPUDevice,
+  carrierImage: PixelBuffer,
+  stream: Uint8Array,
+  plan: EmbedPlan,
+): Promise<PixelBuffer> {
+  const root = tgpu.initFromDevice({ device });
+  try {
+    const carrierWords = packBytesToWords(carrierImage.data);
+    const streamWords = packBytesToWords(stream);
+    const planWords = flattenPlan(plan);
+    const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierImage.channels);
+    const numWords = carrierWords.length;
+    const blocks = Math.ceil(numWords / wordsPerBlock);
+
+    const carrierBuffer = root
+      .createBuffer(d.arrayOf(d.u32, numWords), Array.from(carrierWords))
+      .$usage('storage');
+    // A zero-length storage buffer is invalid, so keep at least one word.
+    const streamBuf = root
+      .createBuffer(d.arrayOf(d.u32, Math.max(1, streamWords.length)), [
+        ...streamWords,
+        ...(streamWords.length === 0 ? [0] : []),
+      ])
+      .$usage('storage');
+    const planBuf = root
+      .createBuffer(d.arrayOf(d.u32, planWords.length), Array.from(planWords))
+      .$usage('storage');
+    const output = root.createBuffer(d.arrayOf(d.u32, numWords)).$usage('storage');
+    const params = root
+      .createBuffer(Params, {
+        slotsPerPixel: plan.slotChannel.length,
+        carrierChannels: carrierImage.channels,
+        wordsPerBlock,
+        pixelsPerBlock,
+        totalBits: stream.length * BITS_PER_BYTE,
+        totalBytes: carrierImage.data.length,
+        numWords,
+        startPixel: 0,
+        startSlot: 0,
+      })
+      .$usage('uniform');
+
+    const bindGroup = root.createBindGroup(encodeLayout, {
+      carrier: carrierBuffer,
+      stream: streamBuf,
+      plan: planBuf,
+      output,
+      params,
+    });
+
+    device.pushErrorScope('validation');
+    root
+      .createComputePipeline({ compute: encodeKernel })
+      .with(bindGroup)
+      .dispatchWorkgroups(Math.ceil(blocks / WORKGROUP_SIZE));
+
+    const words = await output.read();
+    const error = await device.popErrorScope();
+    if (error) {
+      throw new Error(`GPU validation error during encode: ${error.message}`);
+    }
+
+    const bytes = new Uint8Array(Uint32Array.from(words).buffer, 0, carrierImage.data.length);
+    return { ...carrierImage, data: new Uint8ClampedArray(bytes) };
+  } finally {
+    root.destroy();
+  }
+}
+
+/**
+ * Extract the payload from `carrierImage` on the GPU. The framing header is a handful of
+ * bytes, so it is read and validated on the CPU with the shared {@link extractBytes}
+ * / {@link readFramedLength} — identical `MalformedStegoError` semantics — and only
+ * the bulk payload gather runs on the GPU.
+ */
+async function decodeOnGpu(
+  device: GPUDevice,
+  carrierImage: PixelBuffer,
+  plan: EmbedPlan,
+  framing: Framing,
+): Promise<Payload> {
+  const slotsPerPixel = plan.slotChannel.length;
+  const storable = storableBytes(carrierImage, slotsPerPixel);
+
+  let startByte = 0;
+  let count = storable;
+  if (framing !== Framing.RAW) {
+    const header = HEADER_SIZES[framing];
+    if (storable < header) {
+      throw new MalformedStegoError('carrierImage too small to contain a header');
+    }
+    const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
+    const length = readFramedLength(headerBytes, framing);
+    if (length > storable - header) {
+      throw new MalformedStegoError('declared payload length is out of range');
+    }
+    startByte = header;
+    count = length;
+  }
+  if (count === 0) {
+    return new Uint8Array(0);
+  }
+
+  const root = tgpu.initFromDevice({ device });
+  try {
+    const carrierWords = packBytesToWords(carrierImage.data);
+    const planWords = flattenPlan(plan);
+    const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
+    const numWords = Math.ceil(count / BYTES_PER_WORD);
+    const blocks = Math.ceil(numWords / wordsPerBlock);
+
+    // The one division decode needs, done here in JS where it is exact.
+    const startBit = startByte * BITS_PER_BYTE;
+    const startPixel = Math.floor(startBit / slotsPerPixel);
+    const startSlot = startBit % slotsPerPixel;
+
+    const carrierBuffer = root
+      .createBuffer(d.arrayOf(d.u32, carrierWords.length), Array.from(carrierWords))
+      .$usage('storage');
+    const planBuf = root
+      .createBuffer(d.arrayOf(d.u32, planWords.length), Array.from(planWords))
+      .$usage('storage');
+    const output = root.createBuffer(d.arrayOf(d.u32, numWords)).$usage('storage');
+    const params = root
+      .createBuffer(Params, {
+        slotsPerPixel,
+        carrierChannels: carrierImage.channels,
+        wordsPerBlock,
+        pixelsPerBlock,
+        totalBits: count * BITS_PER_BYTE,
+        totalBytes: count,
+        numWords,
+        startPixel,
+        startSlot,
+      })
+      .$usage('uniform');
+
+    const bindGroup = root.createBindGroup(decodeLayout, {
+      carrier: carrierBuffer,
+      plan: planBuf,
+      output,
+      params,
+    });
+
+    device.pushErrorScope('validation');
+    root
+      .createComputePipeline({ compute: decodeKernel })
+      .with(bindGroup)
+      .dispatchWorkgroups(Math.ceil(blocks / WORKGROUP_SIZE));
+
+    const words = await output.read();
+    const error = await device.popErrorScope();
+    if (error) {
+      throw new Error(`GPU validation error during decode: ${error.message}`);
+    }
+
+    return new Uint8Array(Uint32Array.from(words).buffer, 0, count);
+  } finally {
+    root.destroy();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Codec
+// ---------------------------------------------------------------------------
+
+/**
+ * Asynchronously construct an LSB codec, resolving the GPU device up front. Async
+ * because device acquisition ({@link resolveGpuDevice}) is async; the returned codec
+ * then picks GPU or CPU per call.
+ */
+export async function createLsbCodec(options: GpuLsbOptions = {}): Promise<GpuLsbCodec> {
+  const device = await resolveGpuDevice(options.gpu);
+  return new GpuLsbCodec(options, device);
+}
+
+/**
+ * LSB codec with an optional GPU fast path and automatic CPU fallback.
+ *
+ * Prefer the {@link createLsbCodec} factory; the constructor is public only so an
+ * already-resolved device can be injected (e.g. in tests). Everything except the
+ * embed/extract loop is shared with {@link LsbCodec}.
+ */
+export class GpuLsbCodec implements StegoCodec {
+  readonly name = 'lsb';
+  private readonly cpu: LsbCodec;
+  private readonly plan: EmbedPlan;
+  private readonly framing: Framing;
+  private readonly device: GPUDevice | null;
+  private readonly minGpuBytes: number;
+
+  constructor(options: GpuLsbOptions, device: GPUDevice | null) {
+    // LsbCodec validates channelMasks/framing; reuse it for capacity, header
+    // parsing, and the CPU fallback so there is a single source of truth. The plan
+    // is rebuilt here (from the same defaults) to drive the kernels.
+    this.cpu = new LsbCodec(options);
+    this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
+    this.framing = options.framing ?? Framing.FULL;
+    this.device = device;
+    this.minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
+  }
+
+  /** Whether a GPU device was acquired for this codec. */
+  get hasGpu(): boolean {
+    return this.device !== null;
+  }
+
+  /** Usable payload capacity of `carrierImage`, in bytes, net of the framing header. */
+  capacity(carrierImage: PixelBuffer): number {
+    return this.cpu.capacity(carrierImage);
+  }
+
+  /** Which backend {@link encode}/{@link decode} will use for `carrierImage`. */
+  backendFor(carrierImage: PixelBuffer): Backend {
+    return this.usesGpu(carrierImage) ? Backend.GPU : Backend.CPU;
+  }
+
+  async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
+    if (!this.usesGpu(carrierImage)) {
+      return this.cpu.encode(carrierImage, payload);
+    }
+    // Reuse framing and the exact capacity guard from the CPU codec; only the
+    // embed loop differs.
+    assertValidPixelBuffer(carrierImage);
+    const stream = addFraming(payload, this.framing);
+    if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
+      throw new CapacityExceededError(payload.length, this.cpu.capacity(carrierImage));
+    }
+    return encodeOnGpu(this.device!, carrierImage, stream, this.plan);
+  }
+
+  async decode(carrierImage: PixelBuffer): Promise<Payload> {
+    if (!this.usesGpu(carrierImage)) {
+      return this.cpu.decode(carrierImage);
+    }
+    assertValidPixelBuffer(carrierImage);
+    return decodeOnGpu(this.device!, carrierImage, this.plan, this.framing);
+  }
+
+  /** True when a device is present and `carrierImage` clears the size threshold. */
+  private usesGpu(carrierImage: PixelBuffer): boolean {
+    return this.device !== null && carrierImage.data.length >= this.minGpuBytes;
+  }
+}
+
+/** The compute kernels, exposed so tests can resolve them to WGSL without a device. */
+export const kernels = { encode: encodeKernel, decode: decodeKernel };
