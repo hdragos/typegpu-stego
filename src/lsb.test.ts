@@ -41,8 +41,8 @@ function blank(width: number, height: number, channels: ChannelCount = 4): Pixel
  * the public API, no bit-poking. RAW encode and FULL/LENGTH decode share the same
  * default [1,1,1] plan, so the byte layout lines up.
  */
-async function embedRawStream(image: PixelBuffer, stream: Uint8Array): Promise<PixelBuffer> {
-  return new LsbCodec({ framing: Framing.RAW }).encode(image, stream);
+async function embedRawStream(carrierImage: PixelBuffer, stream: Uint8Array): Promise<PixelBuffer> {
+  return new LsbCodec({ framing: Framing.RAW }).encode(carrierImage, stream);
 }
 
 /** Hand-build a FULL-framed byte stream (independently of addFraming) with a chosen length. */
@@ -105,22 +105,22 @@ describe('LsbCodec', () => {
 
     it('Framing.RAW embeds verbatim; decode returns everything, payload at the front', async () => {
       const codec = new LsbCodec({ framing: Framing.RAW });
-      const image = carrier(16, 16);
+      const carrierImage = carrier(16, 16);
       const message = toBytes('raw bytes');
-      const out = await codec.decode(await codec.encode(image, message));
-      expect(out.length).toBe(codec.capacity(image));
+      const out = await codec.decode(await codec.encode(carrierImage, message));
+      expect(out.length).toBe(codec.capacity(carrierImage));
       expect(out.slice(0, message.length)).toEqual(message);
     });
 
     it('capacity reflects the header overhead of each framing', () => {
-      const image = carrier(8, 8); // default masks -> 3 bits/pixel -> 24 storable bytes
-      expect(new LsbCodec({ framing: Framing.FULL }).capacity(image)).toBe(
+      const carrierImage = carrier(8, 8); // default masks -> 3 bits/pixel -> 24 storable bytes
+      expect(new LsbCodec({ framing: Framing.FULL }).capacity(carrierImage)).toBe(
         24 - HEADER_SIZES[Framing.FULL],
       );
-      expect(new LsbCodec({ framing: Framing.LENGTH }).capacity(image)).toBe(
+      expect(new LsbCodec({ framing: Framing.LENGTH }).capacity(carrierImage)).toBe(
         24 - HEADER_SIZES[Framing.LENGTH],
       );
-      expect(new LsbCodec({ framing: Framing.RAW }).capacity(image)).toBe(
+      expect(new LsbCodec({ framing: Framing.RAW }).capacity(carrierImage)).toBe(
         24 - HEADER_SIZES[Framing.RAW],
       );
     });
@@ -157,47 +157,50 @@ describe('LsbCodec', () => {
     });
 
     it('capacity is the total selected planes per pixel', () => {
-      const image = carrier(8, 8); // 64 pixels, full framing (7-byte header)
-      expect(new LsbCodec({ channelMasks: [1, 1, 1] }).capacity(image)).toBe(
+      const carrierImage = carrier(8, 8); // 64 pixels, full framing (7-byte header)
+      expect(new LsbCodec({ channelMasks: [1, 1, 1] }).capacity(carrierImage)).toBe(
         24 - HEADER_SIZES[Framing.FULL],
       ); // 3 bits/px
-      expect(new LsbCodec({ channelMasks: [1, 2, 3] }).capacity(image)).toBe(
+      expect(new LsbCodec({ channelMasks: [1, 2, 3] }).capacity(carrierImage)).toBe(
         32 - HEADER_SIZES[Framing.FULL],
       ); // 4 bits/px
-      expect(new LsbCodec({ channelMasks: [3, 3, 3] }).capacity(image)).toBe(
+      expect(new LsbCodec({ channelMasks: [3, 3, 3] }).capacity(carrierImage)).toBe(
         48 - HEADER_SIZES[Framing.FULL],
       ); // 6 bits/px
-      expect(new LsbCodec({ channelMasks: [255, 255, 255] }).capacity(image)).toBe(
+      expect(new LsbCodec({ channelMasks: [255, 255, 255] }).capacity(carrierImage)).toBe(
         192 - HEADER_SIZES[Framing.FULL],
       ); // 24 bits/px
-      expect(new LsbCodec({ channelMasks: [7, 0, 0] }).capacity(image)).toBe(
+      expect(new LsbCodec({ channelMasks: [7, 0, 0] }).capacity(carrierImage)).toBe(
         24 - HEADER_SIZES[Framing.FULL],
       ); // 3 bits/px, red only
     });
 
     it('touches only the selected planes of each channel and leaves alpha byte-exact', async () => {
-      const image = carrier(16, 16);
+      const carrierImage = carrier(16, 16);
       const masks: [number, number, number] = [1, 2, 4]; // R bit0, G bit1, B bit2
-      const stego = await new LsbCodec({ channelMasks: masks }).encode(image, toBytes('fidelity'));
+      const stego = await new LsbCodec({ channelMasks: masks }).encode(
+        carrierImage,
+        toBytes('fidelity'),
+      );
       const keep = [~masks[0] & 0xff, ~masks[1] & 0xff, ~masks[2] & 0xff];
       for (let i = 0; i < stego.data.length; i++) {
         const channel = i % 4;
         if (channel === 3) {
-          expect(stego.data[i]).toBe(image.data[i]); // alpha untouched
+          expect(stego.data[i]).toBe(carrierImage.data[i]); // alpha untouched
         } else {
-          expect(stego.data[i]! & keep[channel]!).toBe(image.data[i]! & keep[channel]!);
+          expect(stego.data[i]! & keep[channel]!).toBe(carrierImage.data[i]! & keep[channel]!);
         }
       }
     });
 
     it('leaves an unused channel (mask 0) completely untouched', async () => {
-      const image = carrier(16, 16);
+      const carrierImage = carrier(16, 16);
       const stego = await new LsbCodec({ channelMasks: [1, 0, 1] }).encode(
-        image,
+        carrierImage,
         toBytes('no green'),
       );
       for (let i = 1; i < stego.data.length; i += 4) {
-        expect(stego.data[i]).toBe(image.data[i]); // every green byte identical
+        expect(stego.data[i]).toBe(carrierImage.data[i]); // every green byte identical
       }
     });
 
@@ -224,23 +227,23 @@ describe('LsbCodec', () => {
     // Payload vs. capacity boundary: below (<), exactly (=, <=), and one over (>, >=).
     it('accepts a payload below capacity', async () => {
       const codec = new LsbCodec();
-      const image = carrier(8, 8);
-      const under = new Uint8Array(codec.capacity(image) - 1).fill(0x5a);
-      expect(await codec.decode(await codec.encode(image, under))).toEqual(under);
+      const carrierImage = carrier(8, 8);
+      const under = new Uint8Array(codec.capacity(carrierImage) - 1).fill(0x5a);
+      expect(await codec.decode(await codec.encode(carrierImage, under))).toEqual(under);
     });
 
     it('accepts a payload exactly at capacity', async () => {
       const codec = new LsbCodec();
-      const image = carrier(8, 8);
-      const exact = new Uint8Array(codec.capacity(image)).fill(0x5a);
-      expect(await codec.decode(await codec.encode(image, exact))).toEqual(exact);
+      const carrierImage = carrier(8, 8);
+      const exact = new Uint8Array(codec.capacity(carrierImage)).fill(0x5a);
+      expect(await codec.decode(await codec.encode(carrierImage, exact))).toEqual(exact);
     });
 
     it('rejects a payload one byte over capacity', async () => {
       const codec = new LsbCodec();
-      const image = carrier(8, 8);
+      const carrierImage = carrier(8, 8);
       await expect(
-        codec.encode(image, new Uint8Array(codec.capacity(image) + 1)),
+        codec.encode(carrierImage, new Uint8Array(codec.capacity(carrierImage) + 1)),
       ).rejects.toBeInstanceOf(CapacityExceededError);
     });
 
@@ -263,17 +266,17 @@ describe('LsbCodec', () => {
     it('header exactly equal to the carrier: an empty payload round-trips', async () => {
       // 2x4 pixels, 7 red planes -> floor(8*7/8) = 7 storable bytes == FULL header (7).
       const codec = new LsbCodec({ channelMasks: [127, 0, 0] });
-      const image = carrier(2, 4);
-      expect(codec.capacity(image)).toBe(0); // storable == header
-      const stego = await codec.encode(image, new Uint8Array(0));
+      const carrierImage = carrier(2, 4);
+      expect(codec.capacity(carrierImage)).toBe(0); // storable == header
+      const stego = await codec.encode(carrierImage, new Uint8Array(0));
       expect(await codec.decode(stego)).toEqual(new Uint8Array(0));
     });
 
     it('header smaller than the carrier: normal payloads round-trip', async () => {
       const codec = new LsbCodec();
-      const image = carrier(8, 8); // storable 24 >> header 7
+      const carrierImage = carrier(8, 8); // storable 24 >> header 7
       const message = toBytes('room to spare');
-      expect(await codec.decode(await codec.encode(image, message))).toEqual(message);
+      expect(await codec.decode(await codec.encode(carrierImage, message))).toEqual(message);
     });
   });
 
@@ -297,16 +300,19 @@ describe('LsbCodec', () => {
     });
 
     it('declared length exactly at capacity decodes', async () => {
-      const image = carrier16();
-      const cap = codec.capacity(image); // 89
+      const carrierImage = carrier16();
+      const cap = codec.capacity(carrierImage); // 89
       const payload = Array.from({ length: cap }, (_, i) => i & 0xff);
-      const stego = await embedRawStream(image, fullFramed({ length: cap, payload }));
+      const stego = await embedRawStream(carrierImage, fullFramed({ length: cap, payload }));
       expect(Array.from(await codec.decode(stego))).toEqual(payload);
     });
 
     it('declared length one over capacity is rejected', async () => {
-      const image = carrier16();
-      const stego = await embedRawStream(image, fullFramed({ length: codec.capacity(image) + 1 }));
+      const carrierImage = carrier16();
+      const stego = await embedRawStream(
+        carrierImage,
+        fullFramed({ length: codec.capacity(carrierImage) + 1 }),
+      );
       await expect(codec.decode(stego)).rejects.toBeInstanceOf(MalformedStegoError);
     });
 
@@ -317,17 +323,17 @@ describe('LsbCodec', () => {
   });
 
   describe('decode robustness', () => {
-    it('Framing.FULL throws on an un-encoded image (magic detection)', async () => {
+    it('Framing.FULL throws on an un-encoded carrierImage (magic detection)', async () => {
       await expect(new LsbCodec().decode(blank(16, 16))).rejects.toBeInstanceOf(
         MalformedStegoError,
       );
     });
 
-    it('Framing.FULL throws on an image too small to hold a header', async () => {
+    it('Framing.FULL throws on an carrierImage too small to hold a header', async () => {
       await expect(new LsbCodec().decode(blank(2, 2))).rejects.toBeInstanceOf(MalformedStegoError);
     });
 
-    it('Framing.LENGTH cannot detect absence and decodes an empty payload from a blank image', async () => {
+    it('Framing.LENGTH cannot detect absence and decodes an empty payload from a blank carrierImage', async () => {
       const out = await new LsbCodec({ framing: Framing.LENGTH }).decode(blank(16, 16));
       expect(out).toEqual(new Uint8Array(0));
     });
