@@ -8,17 +8,20 @@ the **code**: conventions and how to review changes.
 ## Coding conventions
 
 **Isomorphic & dependency-light**
+
 - Must run unchanged in the browser and in Node. No DOM-lib assumptions and no
   `typeof window` branching — detect capabilities structurally off `globalThis`.
-- The library never takes a GPU-native *runtime* dependency. `@webgpu/types` is
+- The library never takes a GPU-native _runtime_ dependency. `@webgpu/types` is
   a dev-only ambient type dependency; nothing more.
 
 **No magic strings**
-- Any closed set of string values — *especially* anything a consumer can pass or
+
+- Any closed set of string values — _especially_ anything a consumer can pass or
   receive — is a named `as const` object map with a matching type, mirroring
   `Framing` and `GpuMode`. Never inline the raw literal in logic.
 
 **Errors vs. sentinels**
+
 - Malformed or invalid input throws a typed error (`StegoError` and its
   subclasses `CapacityExceededError`, `MalformedStegoError`). Don't return
   sentinels for bad data.
@@ -26,6 +29,7 @@ the **code**: conventions and how to review changes.
   normal outcome, never surfaced as an error.
 
 **Codec & buffer contracts**
+
 - `Encoder` / `Decoder` / `StegoCodec` are async; `Payload` is `Uint8Array`.
 - PixelBuffer is an interleaved RGBA/RGB `Uint8ClampedArray`. Embed into RGB
   channels only; alpha is passed through byte-exact. Index by stride
@@ -34,8 +38,9 @@ the **code**: conventions and how to review changes.
   bytes, `FORMAT_VERSION`. Changing it is a breaking change — pin it in tests.
 
 **Style**
+
 - Clean and teachable over clever — this is a didactic / CV project.
-- Comments explain *why*; use worked examples and ASCII tables for bit/byte and
+- Comments explain _why_; use worked examples and ASCII tables for bit/byte and
   data-layout details. Match the surrounding comment density.
 - Descriptive, self-explaining names (`slotsPerPixel`, `pixelByteOffset`).
 - Keep the public surface deliberate: `index.ts` re-exports selectively;
@@ -48,7 +53,8 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
 ## Reviewing code in this repo
 
 **Test expectations**
-- Any interval/boundary logic is tested at *every* case: `<`, `<=`, `=`, `>=`,
+
+- Any interval/boundary logic is tested at _every_ case: `<`, `<=`, `=`, `>=`,
   `>`. For capacity that means payloads bigger than, exactly equal to, and
   smaller than the carrier.
 - Test malformed input explicitly: corrupt magic bytes -> error; corrupt length
@@ -65,16 +71,18 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
   specifically to ignore failed tests.
 
 **Review workflow**
+
 - For a substantive PR, run the three-lens review and aggregate the findings
   into a markdown: (1) Correctness/Logic + Security, (2) Performance,
   (3) Maintainability.
-- Sort findings by severity (CRITICAL, HIGH, MEDIUM, LOW, NIT) and split them into 
+- Sort findings by severity (CRITICAL, HIGH, MEDIUM, LOW, NIT) and split them into
   "small fixes" (apply now) vs "decide" (design calls that need sign-off before any code changes).
 - Verify claims against the source (types, APIs, behavior) — don't assert from
   memory.
 - Do not post reviews on GitHub unless specifically instructed.
 
 **CI gates**
+
 - CI must be green before merge: the `quality` job (format:check, lint,
   typecheck, build) and the `test` job. CI runs on pushes to master and on
   non-draft PRs.
