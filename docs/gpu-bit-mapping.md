@@ -82,9 +82,11 @@ whose bit index reaches this is past the payload and keeps its carrier bit.
 counting from bit 0 of byte 0. This is the quantity the whole document is about.
 
 > **Naming convention.** Throughout the code and this document, a name ending in
-> `Index` holds a **position**; a bare noun holds a **value**. So
+> `Index` holds a **position**; a bare noun holds a **value**. Where the same
+> unit exists in two frames of reference, `local...` is relative to the worker's
+> block and `global...` is absolute within the image or buffer. So
 > `globalByteIndex` is an offset into the image, while `byte` is the 0-255 value
-> living at that offset — and `wordIndex` versus `word` likewise.
+> living at that offset — and `globalWordIndex` versus `word` likewise.
 
 ## The two master formulas
 
@@ -100,7 +102,7 @@ INVERSE  (GPU, parallel)
     pixel, slot ->  streamBitIndex = pixel * slotsPerPixel + slot
 ```
 
-They are exact inverses: if `streamBitIndex = pixelIndex * slotsPerPixel + slot` with
+They are exact inverses: if `streamBitIndex = globalPixelIndex * slotsPerPixel + slot` with
 `0 <= slot < slotsPerPixel`, then dividing recovers exactly that `pixel` and
 that `slot`.
 
@@ -200,7 +202,7 @@ firstByte  = firstWordIndex * BYTES_PER_WORD
 ```
 localByteIndex  = localPixelIndex * carrierChannels + channel
 globalByteIndex = firstByte + localByteIndex
-wordIndex  = firstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
+globalWordIndex  = firstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
 subByteIndex    = localByteIndex & 3                     // modulo 4,     exact mask
 pixel      = firstPixelIndex + localPixelIndex
 ```
@@ -245,17 +247,17 @@ Worker **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
 firstWordIndex = 2 * 1 = 2      firstPixelIndex = 2 * 1 = 2      firstByte = 8
 
 localPixelIndex = 0, channel = 0 (R):
-    localByteIndex = 0*4 + 0 = 0      globalByteIndex = 8       wordIndex 2, subByteIndex 0
+    localByteIndex = 0*4 + 0 = 0      globalByteIndex = 8       globalWordIndex 2, subByteIndex 0
     slot 0 targets channel 0, plane 0
     streamBitIndex = 2 * 4 + 0 = 8
 
 localPixelIndex = 0, channel = 1 (G):
-    localByteIndex = 1                globalByteIndex = 9       wordIndex 2, subByteIndex 1
+    localByteIndex = 1                globalByteIndex = 9       globalWordIndex 2, subByteIndex 1
     slot 1 targets channel 1, plane 1
     streamBitIndex = 2 * 4 + 1 = 9
 
 localPixelIndex = 0, channel = 2 (B):
-    localByteIndex = 2                globalByteIndex = 10      wordIndex 2, subByteIndex 2
+    localByteIndex = 2                globalByteIndex = 10      globalWordIndex 2, subByteIndex 2
     slot 2 targets channel 2, plane 0   ->  streamBitIndex = 2 * 4 + 2 = 10
     slot 3 targets channel 2, plane 1   ->  streamBitIndex = 2 * 4 + 3 = 11
 
@@ -281,7 +283,7 @@ with no shared counter and no dependency on any other worker.
 **`blockIndex = 0`** owns words 0-2, bytes 0-11, pixels 0-3:
 
 ```
-localPixelIndex  channel  localByteIndex   ->  wordIndex, subByteIndex      pixel
+localPixelIndex  channel  localByteIndex   ->  globalWordIndex, subByteIndex      pixel
     0          0         0             word 0, byte 0          0
     0          1         1             word 0, byte 1
     0          2         2             word 0, byte 2

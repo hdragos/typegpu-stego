@@ -284,9 +284,9 @@ const encodeKernel = tgpu['~unstable'].computeFn({
     localWordIndex < params.wordsPerBlock;
     localWordIndex++
   ) {
-    const wordIndex = firstWordIndex + localWordIndex;
-    if (wordIndex < params.numWords) {
-      encodeLayout.$.output[wordIndex] = encodeLayout.$.carrier[wordIndex]!;
+    const globalWordIndex = firstWordIndex + localWordIndex;
+    if (globalWordIndex < params.numWords) {
+      encodeLayout.$.output[globalWordIndex] = encodeLayout.$.carrier[globalWordIndex]!;
     }
   }
 
@@ -304,19 +304,22 @@ const encodeKernel = tgpu['~unstable'].computeFn({
       if (globalByteIndex >= params.totalBytes) {
         continue;
       }
-      const wordIndex = firstWordIndex + (localByteIndex >> gpuData.u32(2));
-      if (wordIndex >= params.numWords) {
+      const globalWordIndex = firstWordIndex + (localByteIndex >> gpuData.u32(2));
+      if (globalWordIndex >= params.numWords) {
         continue;
       }
-      const pixelIndex = firstPixelIndex + localPixelIndex;
+      const globalPixelIndex = firstPixelIndex + localPixelIndex;
 
-      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByteIndex & gpuData.u32(3));
+      let byte = byteOfWord(
+        encodeLayout.$.output[globalWordIndex]!,
+        localByteIndex & gpuData.u32(3),
+      );
       // Every slot targeting this channel contributes one payload bit.
       for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
         if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
           continue;
         }
-        const bitIndex = pixelIndex * params.slotsPerPixel + slot;
+        const bitIndex = globalPixelIndex * params.slotsPerPixel + slot;
         if (bitIndex >= params.totalBits) {
           continue;
         }
@@ -331,8 +334,8 @@ const encodeKernel = tgpu['~unstable'].computeFn({
           bitOfByte(streamByte, bitIndex & gpuData.u32(7)),
         );
       }
-      encodeLayout.$.output[wordIndex] = withByte(
-        encodeLayout.$.output[wordIndex]!,
+      encodeLayout.$.output[globalWordIndex] = withByte(
+        encodeLayout.$.output[globalWordIndex]!,
         localByteIndex & gpuData.u32(3),
         byte,
       );
@@ -357,7 +360,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
   const blockIndex = input.gid.x;
   const firstWordIndex = blockIndex * params.wordsPerBlock;
 
-  let pixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
+  let globalPixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
   let slot = params.startSlot;
 
   for (
@@ -365,7 +368,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
     localWordIndex < params.wordsPerBlock;
     localWordIndex++
   ) {
-    const wordIndex = firstWordIndex + localWordIndex;
+    const globalWordIndex = firstWordIndex + localWordIndex;
     let word = gpuData.u32(0);
     for (
       let subByteIndex = gpuData.u32(0);
@@ -376,7 +379,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
       for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
         const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
         const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
-        const carrierByteIndex = pixelIndex * params.carrierChannels + channel;
+        const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
         const carrierByte = byteOfWord(
           decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
           carrierByteIndex & gpuData.u32(3),
@@ -386,13 +389,13 @@ const decodeKernel = tgpu['~unstable'].computeFn({
         slot = slot + gpuData.u32(1);
         if (slot >= params.slotsPerPixel) {
           slot = gpuData.u32(0);
-          pixelIndex = pixelIndex + gpuData.u32(1);
+          globalPixelIndex = globalPixelIndex + gpuData.u32(1);
         }
       }
       word = withByte(word, subByteIndex, byte);
     }
-    if (wordIndex < params.numWords) {
-      decodeLayout.$.output[wordIndex] = word;
+    if (globalWordIndex < params.numWords) {
+      decodeLayout.$.output[globalWordIndex] = word;
     }
   }
 });
