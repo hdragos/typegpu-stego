@@ -245,6 +245,60 @@ reads, waits for, or depends on another. It is the same self-contained Celery
 task as before; the cursor is just an optimisation _inside_ a block, avoiding a
 per-bit division. Sequential within a task, fully parallel across them.
 
+### What each task is handed: the flip
+
+Embedding and extraction partition _different things_, and this is the clearest
+way to hold the difference:
+
+- An **embed** task is handed a chunk of the **carrier** and works out what
+  belongs in it.
+- An **extract** task is handed a chunk of the **output payload** and goes and
+  finds the carrier bits that produce it.
+
+Input territory versus output territory. Both still derive everything from
+`blockIndex`; neither ever coordinates.
+
+```
+OUTPUT (payload) — each task owns a contiguous chunk, and is its only writer
+   task 0            task 1            task 2
+  bytes 0-11        bytes 12-23       bytes 24-35
+      ^                 ^                 ^
+      |                 |                 |
+  pixels 18-49      pixels 50-81      pixels 82-113
+CARRIER — each task reads a contiguous run of pixels
+```
+
+(RGBA, default masks: 32 pixels yield 96 bits = 12 payload bytes.
+`startPixel` is 18 rather than 0 because the FULL header's 7 bytes were already
+decoded on the CPU.)
+
+Two details this picture is easy to misread:
+
+- **The pixel run is computed, not searched.** A task does not scan for the
+  pixels it needs; it evaluates `startPixel + blockIndex * pixelsPerBlock` once
+  and then walks forward. The run is contiguous.
+- **It consumes bit-planes, not whole pixels.** Within that run it touches only
+  the `(channel, plane)` pairs the mask selects — with `[1, 1, 1]` that is the
+  least-significant bit of R, G and B, ignoring the other 21 bits of every pixel,
+  alpha included.
+
+### Only writes need to be disjoint
+
+Worth stating plainly, because every discussion of the race above is about
+ownership and it is easy to over-generalise: **reads are unrestricted.** Any
+number of tasks may read the same carrier byte at the same instant with no hazard
+at all — nothing is being modified, so there is nothing to race over. The rule is
+one writer per location, not one accessor per location.
+
+That is what makes the extract kernel's scattered reads a non-issue for
+correctness (they cost throughput, not safety), and it is why the whole design
+only ever talks about sole ownership of _output_.
+
+|             | partitions by         | reads           | writes        |
+| ----------- | --------------------- | --------------- | ------------- |
+| **embed**   | carrier territory     | its own block   | its own block |
+| **extract** | **payload** territory | a run of pixels | its own chunk |
+
 ### The granularity does differ
 
 For 1920x1080 RGBA with default masks (`slotsPerPixel = 3`) and a full payload:

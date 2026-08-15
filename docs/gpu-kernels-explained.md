@@ -178,9 +178,15 @@ touch those words.
 - **Extract** asks: _which carrier bits make up my payload bytes?_ — and writes
   into the payload buffer.
 
-Note what a worker _owns_ has changed. In embed it owned a block of **image**
+Note what a worker owns has changed. In embed it owned a block of **image**
 words; in extract it owns a block of **payload output** words. Same sole-writer
 principle, different buffer.
+
+Put another way, the two kernels partition different things: an embed worker is
+handed a chunk of the _carrier_ and works out what belongs in it, while an
+extract worker is handed a chunk of the _output_ and goes and finds the carrier
+bits that produce it. `gpu-parallelization.md` draws that out, along with why
+only writes — never reads — need to be disjoint.
 
 ## The three loops
 
