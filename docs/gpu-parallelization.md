@@ -5,6 +5,9 @@
 > distributed task queues (Celery) but new to GPU programming. Every GPU term —
 > _invocation, workgroup, lane_ — is defined the first time it appears, in
 > those terms.
+>
+> Companions: `gpu-bit-mapping.md` (the index arithmetic) and
+> `gpu-kernels-explained.md` (a plain-English read of the kernel code).
 
 ## Start here: a GPU job is a Celery job
 

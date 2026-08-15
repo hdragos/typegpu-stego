@@ -8,6 +8,9 @@
 >
 > Every name below is the **actual identifier used in `src/lsb-gpu.ts`**, so the
 > formulas can be read straight against the code.
+>
+> Companion: `gpu-kernels-explained.md` walks the kernel code itself in plain
+> English, using these same formulas.
 
 ## The mental model, confirmed
 
