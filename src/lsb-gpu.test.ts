@@ -259,6 +259,21 @@ describe('kernels compile to WGSL', () => {
     }
   });
 
+  it('gives every integer literal an unsigned suffix', () => {
+    // Regression guard. An unsuffixed literal is an *abstract int*, which `~`
+    // materialises as i32; WGSL has no implicit i32/u32 conversion, so
+    // `byte & ~(1 << plane)` fails on a real device with "no matching overload
+    // for operator & (u32, i32)". TypeGPU resolves it to WGSL happily — only the
+    // device's shader compiler rejects it — so this check stands in for hardware.
+    for (const wgsl of [encode, decode]) {
+      const body = wgsl.slice(wgsl.indexOf('fn '));
+      // Any bare integer literal not followed by `u` (and not part of an
+      // identifier, a @binding/@group attribute, or a vec/array size).
+      const bare = body.match(/(?<![\w.@(])\d+(?![\du])/g) ?? [];
+      expect(bare).toEqual([]);
+    }
+  });
+
   it('declares the carrier read-only and the output writable', () => {
     for (const wgsl of [encode, decode]) {
       expect(wgsl).toContain('var<storage, read> carrier');

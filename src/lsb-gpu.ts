@@ -202,13 +202,13 @@ export function flattenPlan(plan: EmbedPlan): Uint32Array {
  */
 export function byteOfWord(word: number, subIndex: number): number {
   'use gpu';
-  return (word >> (subIndex * BITS_PER_BYTE)) & 0xff;
+  return (word >> (subIndex * gpuData.u32(BITS_PER_BYTE))) & gpuData.u32(0xff);
 }
 
 /** Read bit `bitFromMsb` (0 = most significant) of a byte, as `embedBytes` writes them. */
 export function bitOfByte(byte: number, bitFromMsb: number): number {
   'use gpu';
-  return (byte >> (7 - bitFromMsb)) & 1;
+  return (byte >> (gpuData.u32(7) - bitFromMsb)) & gpuData.u32(1);
 }
 
 /**
@@ -216,10 +216,17 @@ export function bitOfByte(byte: number, bitFromMsb: number): number {
  * clear the target plane, then OR the bit in. Clearing first is required — OR alone
  * can only turn a bit on. Masked to a byte so CPU and GPU agree (JS `~` yields a
  * signed 32-bit value).
+ *
+ * Every literal is wrapped in `gpuData.u32`. An unwrapped one is an *abstract int*,
+ * which `~` materialises as `i32`; WGSL has no implicit i32/u32 conversion, so
+ * `byte & ~(1 << plane)` fails to compile on a real device with "no matching
+ * overload for operator & (u32, i32)". TypeGPU resolves such code to WGSL happily,
+ * so only the device's shader compiler catches it. On the CPU `gpuData.u32(x)` is
+ * the identity, so these helpers still run unchanged in Node.
  */
 export function setBitPlane(byte: number, plane: number, bit: number): number {
   'use gpu';
-  return (byte & (~(1 << plane) & 0xff)) | (bit << plane);
+  return (byte & (~(gpuData.u32(1) << plane) & gpuData.u32(0xff))) | (bit << plane);
 }
 
 /**
@@ -230,8 +237,8 @@ export function setBitPlane(byte: number, plane: number, bit: number): number {
  */
 export function withByte(word: number, subIndex: number, byte: number): number {
   'use gpu';
-  const shift = subIndex * BITS_PER_BYTE;
-  return (word & ~(0xff << shift)) | (byte << shift);
+  const shift = subIndex * gpuData.u32(BITS_PER_BYTE);
+  return (word & ~(gpuData.u32(0xff) << shift)) | (byte << shift);
 }
 
 // ---------------------------------------------------------------------------
