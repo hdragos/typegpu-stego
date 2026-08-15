@@ -274,13 +274,17 @@ const encodeKernel = tgpu['~unstable'].computeFn({
 })((input) => {
   const params = encodeLayout.$.params;
   const blockIndex = input.gid.x;
-  const firstWord = blockIndex * params.wordsPerBlock;
-  const firstPixel = blockIndex * params.pixelsPerBlock;
+  const firstWordIndex = blockIndex * params.wordsPerBlock;
+  const firstPixelIndex = blockIndex * params.pixelsPerBlock;
 
   // Copy this block's words through, so untouched bytes (alpha, and everything
   // past the payload) keep their original values.
-  for (let localWord = gpuData.u32(0); localWord < params.wordsPerBlock; localWord++) {
-    const wordIndex = firstWord + localWord;
+  for (
+    let localWordIndex = gpuData.u32(0);
+    localWordIndex < params.wordsPerBlock;
+    localWordIndex++
+  ) {
+    const wordIndex = firstWordIndex + localWordIndex;
     if (wordIndex < params.numWords) {
       encodeLayout.$.output[wordIndex] = encodeLayout.$.carrier[wordIndex]!;
     }
@@ -289,26 +293,30 @@ const encodeKernel = tgpu['~unstable'].computeFn({
   // Walk this block's pixels and their embeddable channels. Both indices are
   // multiplications off the block origin, so no division is ever needed. The
   // channel loop stops before alpha, which is therefore never written.
-  for (let localPixel = gpuData.u32(0); localPixel < params.pixelsPerBlock; localPixel++) {
+  for (
+    let localPixelIndex = gpuData.u32(0);
+    localPixelIndex < params.pixelsPerBlock;
+    localPixelIndex++
+  ) {
     for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
-      const localByte = localPixel * params.carrierChannels + channel;
-      const globalByte = firstWord * gpuData.u32(BYTES_PER_WORD) + localByte;
-      if (globalByte >= params.totalBytes) {
+      const localByteIndex = localPixelIndex * params.carrierChannels + channel;
+      const globalByteIndex = firstWordIndex * gpuData.u32(BYTES_PER_WORD) + localByteIndex;
+      if (globalByteIndex >= params.totalBytes) {
         continue;
       }
-      const wordIndex = firstWord + (localByte >> gpuData.u32(2));
+      const wordIndex = firstWordIndex + (localByteIndex >> gpuData.u32(2));
       if (wordIndex >= params.numWords) {
         continue;
       }
-      const pixel = firstPixel + localPixel;
+      const pixelIndex = firstPixelIndex + localPixelIndex;
 
-      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByte & gpuData.u32(3));
+      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByteIndex & gpuData.u32(3));
       // Every slot targeting this channel contributes one payload bit.
       for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
         if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
           continue;
         }
-        const bitIndex = pixel * params.slotsPerPixel + slot;
+        const bitIndex = pixelIndex * params.slotsPerPixel + slot;
         if (bitIndex >= params.totalBits) {
           continue;
         }
@@ -325,7 +333,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
       }
       encodeLayout.$.output[wordIndex] = withByte(
         encodeLayout.$.output[wordIndex]!,
-        localByte & gpuData.u32(3),
+        localByteIndex & gpuData.u32(3),
         byte,
       );
     }
@@ -347,20 +355,28 @@ const decodeKernel = tgpu['~unstable'].computeFn({
 })((input) => {
   const params = decodeLayout.$.params;
   const blockIndex = input.gid.x;
-  const firstWord = blockIndex * params.wordsPerBlock;
+  const firstWordIndex = blockIndex * params.wordsPerBlock;
 
-  let pixel = params.startPixel + blockIndex * params.pixelsPerBlock;
+  let pixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
   let slot = params.startSlot;
 
-  for (let localWord = gpuData.u32(0); localWord < params.wordsPerBlock; localWord++) {
-    const wordIndex = firstWord + localWord;
+  for (
+    let localWordIndex = gpuData.u32(0);
+    localWordIndex < params.wordsPerBlock;
+    localWordIndex++
+  ) {
+    const wordIndex = firstWordIndex + localWordIndex;
     let word = gpuData.u32(0);
-    for (let subByte = gpuData.u32(0); subByte < gpuData.u32(BYTES_PER_WORD); subByte++) {
+    for (
+      let subByteIndex = gpuData.u32(0);
+      subByteIndex < gpuData.u32(BYTES_PER_WORD);
+      subByteIndex++
+    ) {
       let byte = gpuData.u32(0);
       for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
         const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
         const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
-        const carrierByteIndex = pixel * params.carrierChannels + channel;
+        const carrierByteIndex = pixelIndex * params.carrierChannels + channel;
         const carrierByte = byteOfWord(
           decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
           carrierByteIndex & gpuData.u32(3),
@@ -370,10 +386,10 @@ const decodeKernel = tgpu['~unstable'].computeFn({
         slot = slot + gpuData.u32(1);
         if (slot >= params.slotsPerPixel) {
           slot = gpuData.u32(0);
-          pixel = pixel + gpuData.u32(1);
+          pixelIndex = pixelIndex + gpuData.u32(1);
         }
       }
-      word = withByte(word, subByte, byte);
+      word = withByte(word, subByteIndex, byte);
     }
     if (wordIndex < params.numWords) {
       decodeLayout.$.output[wordIndex] = word;

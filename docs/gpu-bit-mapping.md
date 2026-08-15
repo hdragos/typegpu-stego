@@ -81,6 +81,11 @@ whose bit index reaches this is past the payload and keeps its carrier bit.
 **`streamBitIndex`** — position of one payload bit within the framed stream,
 counting from bit 0 of byte 0. This is the quantity the whole document is about.
 
+> **Naming convention.** Throughout the code and this document, a name ending in
+> `Index` holds a **position**; a bare noun holds a **value**. So
+> `globalByteIndex` is an offset into the image, while `byte` is the 0-255 value
+> living at that offset — and `wordIndex` versus `word` likewise.
+
 ## The two master formulas
 
 Everything reduces to this pair. The CPU codec walks it **forward**; the GPU
@@ -92,10 +97,10 @@ FORWARD  (CPU, sequential)
                         slot  = streamBitIndex mod slotsPerPixel
 
 INVERSE  (GPU, parallel)
-    pixel, slot     ->  streamBitIndex = pixel * slotsPerPixel + slot
+    pixel, slot ->  streamBitIndex = pixel * slotsPerPixel + slot
 ```
 
-They are exact inverses: if `streamBitIndex = pixel * slotsPerPixel + slot` with
+They are exact inverses: if `streamBitIndex = pixelIndex * slotsPerPixel + slot` with
 `0 <= slot < slotsPerPixel`, then dividing recovers exactly that `pixel` and
 that `slot`.
 
@@ -182,22 +187,22 @@ pixelsPerBlock = bytesPerBlock / carrierChannels
 ### Block origin (multiplication only)
 
 ```
-firstWord  = blockIndex * wordsPerBlock
-firstPixel = blockIndex * pixelsPerBlock
-firstByte  = firstWord * BYTES_PER_WORD
+firstWordIndex  = blockIndex * wordsPerBlock
+firstPixelIndex = blockIndex * pixelsPerBlock
+firstByte  = firstWordIndex * BYTES_PER_WORD
 ```
 
-### For each `localPixel` in the block, and each embeddable `channel`
+### For each `localPixelIndex` in the block, and each embeddable `channel`
 
-`localPixel` runs `0 .. pixelsPerBlock - 1`; `channel` runs
+`localPixelIndex` runs `0 .. pixelsPerBlock - 1`; `channel` runs
 `0 .. EMBEDDABLE_CHANNELS - 1`, so alpha is simply never reached.
 
 ```
-localByte  = localPixel * carrierChannels + channel
-globalByte = firstByte + localByte
-wordIndex  = firstWord + (localByte >> 2)      // divide by 4,  exact shift
-subByte    = localByte & 3                     // modulo 4,     exact mask
-pixel      = firstPixel + localPixel
+localByteIndex  = localPixelIndex * carrierChannels + channel
+globalByteIndex = firstByte + localByteIndex
+wordIndex  = firstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
+subByteIndex    = localByteIndex & 3                     // modulo 4,     exact mask
+pixel      = firstPixelIndex + localPixelIndex
 ```
 
 ### For each `slot` whose channel matches
@@ -225,7 +230,7 @@ bit on, never off.
 
 ```
 byte = (byte & ~(1 << plane) & 0xFF) | (bit << plane)
-word = (word & ~(0xFF << (subByte * 8))) | (byte << (subByte * 8))
+word = (word & ~(0xFF << (subByteIndex * 8))) | (byte << (subByteIndex * 8))
 ```
 
 ## Worked example 1 — RGBA, masks `[1, 2, 3]`
@@ -237,20 +242,20 @@ B/bit1 — so `slotsPerPixel = 4`.
 Worker **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
 
 ```
-firstWord = 2 * 1 = 2      firstPixel = 2 * 1 = 2      firstByte = 8
+firstWordIndex = 2 * 1 = 2      firstPixelIndex = 2 * 1 = 2      firstByte = 8
 
-localPixel = 0, channel = 0 (R):
-    localByte = 0*4 + 0 = 0      globalByte = 8       wordIndex 2, subByte 0
+localPixelIndex = 0, channel = 0 (R):
+    localByteIndex = 0*4 + 0 = 0      globalByteIndex = 8       wordIndex 2, subByteIndex 0
     slot 0 targets channel 0, plane 0
     streamBitIndex = 2 * 4 + 0 = 8
 
-localPixel = 0, channel = 1 (G):
-    localByte = 1                globalByte = 9       wordIndex 2, subByte 1
+localPixelIndex = 0, channel = 1 (G):
+    localByteIndex = 1                globalByteIndex = 9       wordIndex 2, subByteIndex 1
     slot 1 targets channel 1, plane 1
     streamBitIndex = 2 * 4 + 1 = 9
 
-localPixel = 0, channel = 2 (B):
-    localByte = 2                globalByte = 10      wordIndex 2, subByte 2
+localPixelIndex = 0, channel = 2 (B):
+    localByteIndex = 2                globalByteIndex = 10      wordIndex 2, subByteIndex 2
     slot 2 targets channel 2, plane 0   ->  streamBitIndex = 2 * 4 + 2 = 10
     slot 3 targets channel 2, plane 1   ->  streamBitIndex = 2 * 4 + 3 = 11
 
@@ -276,7 +281,7 @@ with no shared counter and no dependency on any other worker.
 **`blockIndex = 0`** owns words 0-2, bytes 0-11, pixels 0-3:
 
 ```
-localPixel  channel  localByte   ->  wordIndex, subByte      pixel
+localPixelIndex  channel  localByteIndex   ->  wordIndex, subByteIndex      pixel
     0          0         0             word 0, byte 0          0
     0          1         1             word 0, byte 1
     0          2         2             word 0, byte 2
@@ -311,12 +316,12 @@ holding byte 3 would have to discover that it is pixel 1's red channel — that 
 compute `floor(3 / carrierChannels)` and `3 mod carrierChannels`. That division
 is exactly the one TypeGPU compiles through `f32`, which stops being exact past
 2^24 and silently corrupts large carriers. Aligning blocks to pixel boundaries
-replaces it with `firstPixel = blockIndex * pixelsPerBlock` — a multiplication.
+replaces it with `firstPixelIndex = blockIndex * pixelsPerBlock` — a multiplication.
 
-| constraint       | why it exists               | satisfied by                  |
-| ---------------- | --------------------------- | ----------------------------- |
-| whole **words**  | no two workers share a word | any whole-word block (even 1) |
-| whole **pixels** | keeps `firstPixel` exact    | **the LCM block**             |
+| constraint       | why it exists                 | satisfied by                  |
+| ---------------- | ----------------------------- | ----------------------------- |
+| whole **words**  | no two workers share a word   | any whole-word block (even 1) |
+| whole **pixels** | keeps `firstPixelIndex` exact | **the LCM block**             |
 
 Both are required; the LCM block is simply the smallest unit satisfying both at
 once. The two failure modes differ sharply, which is worth remembering: breaking
