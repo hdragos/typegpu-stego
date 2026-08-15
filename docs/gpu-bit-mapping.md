@@ -189,9 +189,9 @@ pixelsPerBlock = bytesPerBlock / carrierChannels
 ### Block origin (multiplication only)
 
 ```
-firstWordIndex  = blockIndex * wordsPerBlock
-firstPixelIndex = blockIndex * pixelsPerBlock
-firstByte  = firstWordIndex * BYTES_PER_WORD
+blockFirstWordIndex  = blockIndex * wordsPerBlock
+blockFirstPixelIndex = blockIndex * pixelsPerBlock
+firstByte  = blockFirstWordIndex * BYTES_PER_WORD
 ```
 
 ### For each `localPixelIndex` in the block, and each embeddable `channel`
@@ -202,9 +202,9 @@ firstByte  = firstWordIndex * BYTES_PER_WORD
 ```
 localByteIndex  = localPixelIndex * carrierChannels + channel
 globalByteIndex = firstByte + localByteIndex
-globalWordIndex  = firstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
+globalWordIndex  = blockFirstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
 subByteIndex    = localByteIndex & 3                     // modulo 4,     exact mask
-pixel      = firstPixelIndex + localPixelIndex
+pixel      = blockFirstPixelIndex + localPixelIndex
 ```
 
 ### For each `slot` whose channel matches
@@ -244,7 +244,7 @@ B/bit1 — so `slotsPerPixel = 4`.
 Worker **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
 
 ```
-firstWordIndex = 2 * 1 = 2      firstPixelIndex = 2 * 1 = 2      firstByte = 8
+blockFirstWordIndex = 2 * 1 = 2      blockFirstPixelIndex = 2 * 1 = 2      firstByte = 8
 
 localPixelIndex = 0, channel = 0 (R):
     localByteIndex = 0*4 + 0 = 0      globalByteIndex = 8       globalWordIndex 2, subByteIndex 0
@@ -318,12 +318,12 @@ holding byte 3 would have to discover that it is pixel 1's red channel — that 
 compute `floor(3 / carrierChannels)` and `3 mod carrierChannels`. That division
 is exactly the one TypeGPU compiles through `f32`, which stops being exact past
 2^24 and silently corrupts large carriers. Aligning blocks to pixel boundaries
-replaces it with `firstPixelIndex = blockIndex * pixelsPerBlock` — a multiplication.
+replaces it with `blockFirstPixelIndex = blockIndex * pixelsPerBlock` — a multiplication.
 
-| constraint       | why it exists                 | satisfied by                  |
-| ---------------- | ----------------------------- | ----------------------------- |
-| whole **words**  | no two workers share a word   | any whole-word block (even 1) |
-| whole **pixels** | keeps `firstPixelIndex` exact | **the LCM block**             |
+| constraint       | why it exists                      | satisfied by                  |
+| ---------------- | ---------------------------------- | ----------------------------- |
+| whole **words**  | no two workers share a word        | any whole-word block (even 1) |
+| whole **pixels** | keeps `blockFirstPixelIndex` exact | **the LCM block**             |
 
 Both are required; the LCM block is simply the smallest unit satisfying both at
 once. The two failure modes differ sharply, which is worth remembering: breaking
