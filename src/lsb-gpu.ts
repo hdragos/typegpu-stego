@@ -160,9 +160,9 @@ export function packBytesToWords(bytes: Uint8Array | Uint8ClampedArray): Uint32A
  */
 export function flattenPlan(plan: EmbedPlan): Uint32Array {
   const flat = new Uint32Array(plan.slotChannel.length * 2);
-  for (let s = 0; s < plan.slotChannel.length; s++) {
-    flat[2 * s] = plan.slotChannel[s]!;
-    flat[2 * s + 1] = plan.slotPlane[s]!;
+  for (let slot = 0; slot < plan.slotChannel.length; slot++) {
+    flat[2 * slot] = plan.slotChannel[slot]!;
+    flat[2 * slot + 1] = plan.slotPlane[slot]!;
   }
   return flat;
 }
@@ -272,44 +272,44 @@ const encodeKernel = tgpu['~unstable'].computeFn({
   in: { gid: d.builtin.globalInvocationId },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
-  const p = encodeLayout.$.params;
-  const block = input.gid.x;
-  const firstWord = block * p.wordsPerBlock;
-  const firstPixel = block * p.pixelsPerBlock;
+  const params = encodeLayout.$.params;
+  const blockIndex = input.gid.x;
+  const firstWord = blockIndex * params.wordsPerBlock;
+  const firstPixel = blockIndex * params.pixelsPerBlock;
 
   // Copy this block's words through, so untouched bytes (alpha, and everything
   // past the payload) keep their original values.
-  for (let lw = d.u32(0); lw < p.wordsPerBlock; lw++) {
-    const w = firstWord + lw;
-    if (w < p.numWords) {
-      encodeLayout.$.output[w] = encodeLayout.$.carrier[w]!;
+  for (let localWord = d.u32(0); localWord < params.wordsPerBlock; localWord++) {
+    const wordIndex = firstWord + localWord;
+    if (wordIndex < params.numWords) {
+      encodeLayout.$.output[wordIndex] = encodeLayout.$.carrier[wordIndex]!;
     }
   }
 
   // Walk this block's pixels and their embeddable channels. Both indices are
   // multiplications off the block origin, so no division is ever needed. The
   // channel loop stops before alpha, which is therefore never written.
-  for (let lp = d.u32(0); lp < p.pixelsPerBlock; lp++) {
-    for (let ch = d.u32(0); ch < d.u32(EMBEDDABLE_CHANNELS); ch++) {
-      const localByte = lp * p.carrierChannels + ch;
+  for (let localPixel = d.u32(0); localPixel < params.pixelsPerBlock; localPixel++) {
+    for (let channel = d.u32(0); channel < d.u32(EMBEDDABLE_CHANNELS); channel++) {
+      const localByte = localPixel * params.carrierChannels + channel;
       const globalByte = firstWord * d.u32(BYTES_PER_WORD) + localByte;
-      if (globalByte >= p.totalBytes) {
+      if (globalByte >= params.totalBytes) {
         continue;
       }
       const wordIndex = firstWord + (localByte >> d.u32(2));
-      if (wordIndex >= p.numWords) {
+      if (wordIndex >= params.numWords) {
         continue;
       }
-      const pixel = firstPixel + lp;
+      const pixel = firstPixel + localPixel;
 
       let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByte & d.u32(3));
       // Every slot targeting this channel contributes one payload bit.
-      for (let s = d.u32(0); s < p.slotsPerPixel; s++) {
-        if (encodeLayout.$.plan[d.u32(2) * s]! !== ch) {
+      for (let slot = d.u32(0); slot < params.slotsPerPixel; slot++) {
+        if (encodeLayout.$.plan[d.u32(2) * slot]! !== channel) {
           continue;
         }
-        const bitIndex = pixel * p.slotsPerPixel + s;
-        if (bitIndex >= p.totalBits) {
+        const bitIndex = pixel * params.slotsPerPixel + slot;
+        if (bitIndex >= params.totalBits) {
           continue;
         }
         const streamByteIndex = bitIndex >> d.u32(3);
@@ -319,7 +319,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
         );
         byte = setBitPlane(
           byte,
-          encodeLayout.$.plan[d.u32(2) * s + d.u32(1)]!,
+          encodeLayout.$.plan[d.u32(2) * slot + d.u32(1)]!,
           bitOfByte(streamByte, bitIndex & d.u32(7)),
         );
       }
@@ -345,37 +345,37 @@ const decodeKernel = tgpu['~unstable'].computeFn({
   in: { gid: d.builtin.globalInvocationId },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
-  const p = decodeLayout.$.params;
-  const block = input.gid.x;
-  const firstWord = block * p.wordsPerBlock;
+  const params = decodeLayout.$.params;
+  const blockIndex = input.gid.x;
+  const firstWord = blockIndex * params.wordsPerBlock;
 
-  let pixel = p.startPixel + block * p.pixelsPerBlock;
-  let slot = p.startSlot;
+  let pixel = params.startPixel + blockIndex * params.pixelsPerBlock;
+  let slot = params.startSlot;
 
-  for (let lw = d.u32(0); lw < p.wordsPerBlock; lw++) {
-    const wordIndex = firstWord + lw;
+  for (let localWord = d.u32(0); localWord < params.wordsPerBlock; localWord++) {
+    const wordIndex = firstWord + localWord;
     let word = d.u32(0);
-    for (let sub = d.u32(0); sub < d.u32(BYTES_PER_WORD); sub++) {
+    for (let subByte = d.u32(0); subByte < d.u32(BYTES_PER_WORD); subByte++) {
       let byte = d.u32(0);
-      for (let b = d.u32(0); b < d.u32(BITS_PER_BYTE); b++) {
+      for (let bitInByte = d.u32(0); bitInByte < d.u32(BITS_PER_BYTE); bitInByte++) {
         const channel = decodeLayout.$.plan[d.u32(2) * slot]!;
         const plane = decodeLayout.$.plan[d.u32(2) * slot + d.u32(1)]!;
-        const carrierByteIndex = pixel * p.carrierChannels + channel;
+        const carrierByteIndex = pixel * params.carrierChannels + channel;
         const carrierByte = byteOfWord(
           decodeLayout.$.carrier[carrierByteIndex >> d.u32(2)]!,
           carrierByteIndex & d.u32(3),
         );
         // Most-significant bit first, mirroring how embedBytes wrote them.
-        byte = byte | (((carrierByte >> plane) & d.u32(1)) << (d.u32(7) - b));
+        byte = byte | (((carrierByte >> plane) & d.u32(1)) << (d.u32(7) - bitInByte));
         slot = slot + d.u32(1);
-        if (slot >= p.slotsPerPixel) {
+        if (slot >= params.slotsPerPixel) {
           slot = d.u32(0);
           pixel = pixel + d.u32(1);
         }
       }
-      word = withByte(word, sub, byte);
+      word = withByte(word, subByte, byte);
     }
-    if (wordIndex < p.numWords) {
+    if (wordIndex < params.numWords) {
       decodeLayout.$.output[wordIndex] = word;
     }
   }

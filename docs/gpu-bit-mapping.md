@@ -3,251 +3,296 @@
 > Context: design notes for the GPU (TypeGPU) LSB backend in `typegpu-stego`
 > (issue #5). Companion to `gpu-parallelization.md`, which covers the execution
 > model (invocations, workgroups, lanes). This document covers the **index
-> arithmetic**: given an invocation index, exactly which payload bits land in
+> arithmetic**: given one worker's index, exactly which payload bits land in
 > which carrier bytes, and why every formula avoids division.
+>
+> Every name below is the **actual identifier used in `src/lsb-gpu.ts`**, so the
+> formulas can be read straight against the code.
 
 ## The mental model, confirmed
 
 The model this document formalises:
 
-> Each worker is assigned a word (or K words) from the carrier image so that no
-> two workers collide. That worker works out for itself which payload bits belong
-> in its words. The buffers are shared, so every worker reads the same carrier and
-> payload directly from memory. The result is many workers running in parallel
-> without disturbing each other.
+> Each worker is assigned a word (or several words) from the carrier image so
+> that no two workers collide. That worker works out for itself which payload
+> bits belong in its words. The buffers are shared, so every worker reads the
+> same carrier and payload directly from memory. The result is many workers
+> running in parallel without disturbing each other.
 
 That is correct. Four refinements:
 
-**1. Workers do not write to the carrier — it is bound read-only.** Each
-invocation owns a disjoint block of **output** words. That is where race-freedom
-actually comes from, and it is also what guarantees the caller's image is never
-mutated: at the hardware level, the input is not writable.
+**1. Workers never write to the carrier — it is bound read-only.** Each worker
+owns a disjoint block of **output** words. That is where race-freedom actually
+comes from, and it is also what guarantees the caller's image is never mutated:
+at the hardware level, the input is not writable.
 
-| buffer    | access         | contents                             |
-| --------- | -------------- | ------------------------------------ |
-| `carrier` | **read-only**  | the original image words             |
-| `stream`  | read-only      | framed payload (header + bytes)      |
-| `plan`    | read-only      | flattened slot table                 |
-| `output`  | **read-write** | the result                           |
-| `params`  | uniform        | scalars (`S`, `C`, block sizes, ...) |
+| buffer    | access         | contents                                     |
+| --------- | -------------- | -------------------------------------------- |
+| `carrier` | **read-only**  | the original image, packed into 32-bit words |
+| `stream`  | read-only      | the framed payload (header + payload bytes)  |
+| `plan`    | read-only      | the flattened slot table (see below)         |
+| `output`  | **read-write** | the result                                   |
+| `params`  | uniform        | the precomputed scalars                      |
 
-**2. The unit of work is a _block_, not always a single word,** because with RGB a
-pixel straddles word boundaries (worked example 2 below).
+**2. The unit of work is a _block_, not always a single word,** because with RGB
+a pixel straddles word boundaries.
 
-**3. "One core per word" is figurative.** There are far more invocations than
-physical lanes; the GPU schedules them in batches. What matters is that they are
-logically concurrent, in unspecified order.
+**3. "One core per word" is figurative.** There are far more workers than
+physical lanes; the GPU schedules them in batches. What matters is that they run
+concurrently in unspecified order.
 
 **4. Nothing is "allocated" to a worker.** No scheduler hands out ranges — each
 worker computes its own range from its index. That is why zero coordination is
-required.
+needed.
 
-## Notation
+## The quantities involved
 
-| symbol | meaning                                     | name in code      |
-| ------ | ------------------------------------------- | ----------------- |
-| `g`    | invocation index (`global_invocation_id.x`) | — (hardware)      |
-| `C`    | channels per pixel (3 or 4)                 | `carrierChannels` |
-| `S`    | slots (payload bits) per pixel              | `slotsPerPixel`   |
-| `Wb`   | words per block                             | `wordsPerBlock`   |
-| `Pb`   | pixels per block                            | `pixelsPerBlock`  |
-| `T`    | total bits in the framed stream             | `totalBits`       |
+Rather than a table of symbols to memorise, here is each quantity, by its real
+name, and what it physically is.
+
+**`slotsPerPixel`** — how many payload bits one pixel can carry. A **slot** is
+one place a single payload bit can live: a (channel, bit-plane) pair. Channel
+masks `[1, 2, 3]` produce four slots per pixel — R/bit0, G/bit1, B/bit0, B/bit1
+— so `slotsPerPixel` is 4. The default masks `[1, 1, 1]` give three slots
+(the least-significant bit of R, of G, and of B), so `slotsPerPixel` is 3.
+
+**`plan`** — the slot table, flattened for the GPU as
+`[channel0, plane0, channel1, plane1, ...]`. Slot `slot`'s channel is at index
+`2 * slot`, and its bit-plane at `2 * slot + 1`. This is the same plan the CPU
+codec builds, uploaded verbatim.
+
+**`carrierChannels`** — bytes per pixel: 3 for RGB, 4 for RGBA. Note this is
+_not_ the same as the number of channels we embed into, which is
+`EMBEDDABLE_CHANNELS` (currently 3, R/G/B only). Keeping the two separate is
+what lets alpha be skipped without special-casing.
+
+**`BYTES_PER_WORD`** — always 4. A word is 32 bits of GPU memory, imposed by
+hardware; it never changes to match the pixel format.
+
+**`wordsPerBlock` / `pixelsPerBlock`** — the size of one worker's block, in words
+and in pixels. Computed on the host.
+
+**`blockIndex`** — the worker's own index (`input.gid.x`). The single input that
+distinguishes one worker from another.
+
+**`totalBits`** — how many bits the framed stream actually contains. Any slot
+whose bit index reaches this is past the payload and keeps its carrier bit.
+
+**`streamBitIndex`** — position of one payload bit within the framed stream,
+counting from bit 0 of byte 0. This is the quantity the whole document is about.
 
 ## The two master formulas
 
-Everything reduces to this pair. The CPU walks it **forward**; the GPU runs it
-**backward**:
+Everything reduces to this pair. The CPU codec walks it **forward**; the GPU
+kernel runs it **backward**:
 
 ```
-FORWARD  (CPU, sequential)    stream bit i  ->  pixel = floor(i / S),  slot = i mod S
+FORWARD  (CPU, sequential)
+    streamBitIndex  ->  pixel = floor(streamBitIndex / slotsPerPixel)
+                        slot  = streamBitIndex mod slotsPerPixel
 
-INVERSE  (GPU, parallel)      pixel p, slot s  ->  stream bit i = p*S + s
+INVERSE  (GPU, parallel)
+    pixel, slot     ->  streamBitIndex = pixel * slotsPerPixel + slot
 ```
 
-They are exact inverses: if `i = p*S + s` with `0 <= s < S`, then
-`floor(i/S) = p` and `i mod S = s`.
+They are exact inverses: if `streamBitIndex = pixel * slotsPerPixel + slot` with
+`0 <= slot < slotsPerPixel`, then dividing recovers exactly that `pixel` and
+that `slot`.
 
-**Note what the inverse costs: one multiply and one add. No division.** That
-single fact is why the GPU version is exact. The forward direction needs
-`floor(i/S)` — precisely the division that TypeGPU would compile through `f32`
-(exact only to 2^24), silently corrupting large images.
+**Note what the inverse costs: one multiply and one add. No division.** That is
+why the GPU version is exact. The forward direction needs a division, and
+TypeGPU compiles `/` on `u32` through a float-restricted signature — i.e. as
+`f32` division, exact only up to 2^24 — which silently corrupts exactly the
+large carriers the GPU exists for.
+
+## Seeing both sides at once
+
+The clearest way to hold this is two rulers over the same data: the **carrier**,
+measured in words and pixels, and the **stream**, measured in bits.
+
+RGBA with default masks `[1, 1, 1]`, so `slotsPerPixel = 3` and
+`carrierChannels = 4`:
+
+```
+CARRIER SIDE — where bits are stored
+
+  byte index:      0      1      2      3   |   4      5      6      7
+  contents:       R0     G0     B0     A0   |  R1     G1     B1     A1
+  words:        |......... word 0 .........|......... word 1 .........|
+  pixels:       |........ pixel 0 .........|........ pixel 1 .........|
+  slots:        slot 0 slot 1 slot 2   --   | slot 0 slot 1 slot 2   --
+                   ^      ^      ^          |    ^      ^      ^
+                   |      |      |          |    |      |      |
+  streamBitIndex:  0      1      2          |    3      4      5
+
+                  streamBitIndex = pixel * slotsPerPixel + slot
+                  pixel 1, slot 0  ->  1 * 3 + 0  =  3   (matches above)
+
+
+STREAM SIDE — where those bits come from
+
+  stream byte 0:   1  0  1  1  0  0  1  0     <- an example payload byte
+  bit position:    7  6  5  4  3  2  1  0     (most-significant bit first)
+  streamBitIndex:  0  1  2  3  4  5  6  7
+                   |  |  |  |  |  |
+                   |  |  |  +--+--+---> land in pixel 1 (slots 0,1,2)
+                   +--+--+-------------> land in pixel 0 (slots 0,1,2)
+```
+
+Two things to read off this. First, alpha has **no slot** — the channel loop
+stops before it, so byte 3 is copied through untouched. Second, the stream is
+consumed most-significant-bit-first within each byte, which is why extracting a
+bit uses `7 - bitWithinByte` rather than `bitWithinByte`.
+
+For RGB the carrier ruler shifts, because a pixel is 3 bytes while a word is
+still 4:
+
+```
+  byte index:    0    1    2    3    4    5    6    7    8    9   10   11
+  contents:     R0   G0   B0   R1   G1   B1   R2   G2   B2   R3   G3   B3
+  words:      |...... word 0 .....|..... word 1 ......|..... word 2 ......|
+  pixels:     |... pixel 0 ...|... pixel 1 ...|... pixel 2 ...|. pixel 3 .|
+  slots:       s0   s1   s2   s0   s1   s2   s0   s1   s2   s0   s1   s2
+  streamBit:    0    1    2    3    4    5    6    7    8    9   10   11
+
+              pixel 1 occupies bytes 3,4,5 — which straddle words 0 and 1
+```
+
+The slot and stream-bit rulers stay perfectly regular; only the _word_ ruler
+falls out of step. That misalignment is the entire reason blocks exist.
 
 ## The full chain, explicitly
 
-### Block sizing (host, in JS — the only real divisions)
+### Block sizing (computed on the host, in JavaScript)
+
+These are the only real divisions anywhere in the algorithm, and they are done
+where integer arithmetic is exact.
 
 ```
-bytesPerBlock = lcm(C, 4) = C*4 / gcd(C, 4)
-Wb            = bytesPerBlock / 4
-Pb            = bytesPerBlock / C
+bytesPerBlock  = lcm(carrierChannels, BYTES_PER_WORD)
+               = carrierChannels * BYTES_PER_WORD / gcd(carrierChannels, BYTES_PER_WORD)
 
-  C = 4  ->  bytesPerBlock = 4     Wb = 1    Pb = 1
-  C = 3  ->  bytesPerBlock = 12    Wb = 3    Pb = 4
+wordsPerBlock  = bytesPerBlock / BYTES_PER_WORD
+pixelsPerBlock = bytesPerBlock / carrierChannels
+
+  RGBA:  bytesPerBlock = lcm(4, 4) = 4    wordsPerBlock = 1   pixelsPerBlock = 1
+  RGB:   bytesPerBlock = lcm(3, 4) = 12   wordsPerBlock = 3   pixelsPerBlock = 4
 ```
 
 ### Block origin (multiplication only)
 
 ```
-firstWord  = g * Wb
-firstPixel = g * Pb
-firstByte  = firstWord * 4
+firstWord  = blockIndex * wordsPerBlock
+firstPixel = blockIndex * pixelsPerBlock
+firstByte  = firstWord * BYTES_PER_WORD
 ```
 
-### Per local pixel `lp` in `[0, Pb)` and channel `ch` in `[0, 3)`
+### For each `localPixel` in the block, and each embeddable `channel`
 
-Alpha is simply outside the loop, so it is never visited.
+`localPixel` runs `0 .. pixelsPerBlock - 1`; `channel` runs
+`0 .. EMBEDDABLE_CHANNELS - 1`, so alpha is simply never reached.
 
 ```
-localByte  = lp*C + ch
+localByte  = localPixel * carrierChannels + channel
 globalByte = firstByte + localByte
-wordIndex  = firstWord + (localByte >> 2)      // /4,   exact
-subByte    = localByte & 3                     // mod 4, exact
-pixel      = firstPixel + lp
+wordIndex  = firstWord + (localByte >> 2)      // divide by 4,  exact shift
+subByte    = localByte & 3                     // modulo 4,     exact mask
+pixel      = firstPixel + localPixel
 ```
 
-### Per slot `s` in `[0, S)` where `plan.channel[s] == ch`
+### For each `slot` whose channel matches
 
 ```
-i     = pixel*S + s                            // <- the inverse formula
-if i >= T:  skip (past the payload — keep the carrier bit)
-plane = plan.plane[s]
+streamBitIndex = pixel * slotsPerPixel + slot          // the inverse formula
+if streamBitIndex >= totalBits:  skip — past the payload, keep the carrier bit
+plane = plan[2 * slot + 1]
 ```
 
-### Fetching stream bit `i` (all powers of two, all exact)
+### Fetching the payload bit (every step a power of two, so all exact)
 
 ```
-streamByteIndex = i >> 3                       // /8    -> which byte
-bitWithinByte   = i & 7                        // mod 8 -> which bit
-streamWord      = stream[streamByteIndex >> 2] // /4    -> which word
-streamByte      = (streamWord >> ((streamByteIndex & 3)*8)) & 0xFF
-bit             = (streamByte >> (7 - bitWithinByte)) & 1     // MSB-first
+streamByteIndex = streamBitIndex >> 3                  // divide by 8
+bitWithinByte   = streamBitIndex & 7                   // modulo 8
+streamWord      = stream[streamByteIndex >> 2]         // divide by 4
+streamByte      = (streamWord >> ((streamByteIndex & 3) * 8)) & 0xFF
+bit             = (streamByte >> (7 - bitWithinByte)) & 1
 ```
 
-### Writing it
+### Writing it back
 
-Clear the plane, then OR in — OR alone can never turn a bit off.
+Clear the target plane first, then OR the bit in — OR alone can only ever turn a
+bit on, never off.
 
 ```
 byte = (byte & ~(1 << plane) & 0xFF) | (bit << plane)
-word = (word & ~(0xFF << (subByte*8))) | (byte << (subByte*8))
+word = (word & ~(0xFF << (subByte * 8))) | (byte << (subByte * 8))
 ```
 
 ## Worked example 1 — RGBA, masks `[1, 2, 3]`
 
-`C = 4`, so `S = 4` (slots: R/bit0, G/bit1, B/bit0, B/bit1) and `Wb = Pb = 1` —
-one block = one word = one pixel.
+`carrierChannels = 4`, so `wordsPerBlock = pixelsPerBlock = 1`: one block is one
+word and one pixel. Masks `[1, 2, 3]` give four slots — R/bit0, G/bit1, B/bit0,
+B/bit1 — so `slotsPerPixel = 4`.
 
-Invocation **g = 2** owns word 2, pixel 2, bytes 8-11:
-
-```
-lp=0  ch=0 (R): localByte=0  globalByte=8   word 2, sub 0   slot 0 (plane 0)  i = 2*4+0 = 8
-      ch=1 (G): localByte=1  globalByte=9   word 2, sub 1   slot 1 (plane 1)  i = 2*4+1 = 9
-      ch=2 (B): localByte=2  globalByte=10  word 2, sub 2   slot 2 (plane 0)  i = 2*4+2 = 10
-                                                            slot 3 (plane 1)  i = 2*4+3 = 11
-      byte 11 = A  ->  never visited, copied through untouched
-```
-
-Word 2 absorbs stream bits **8, 9, 10, 11** — derived from the number `2` alone,
-with no shared counter and no dependency on any other invocation.
-
-> **Caveat — the alpha line is a today-assumption, not a law.** Byte 11 is skipped
-> only because the channel loop runs `ch in [0, 3)`, i.e. up to
-> `EMBEDDABLE_CHANNELS`, which is currently 3. `pixel-buffer.ts` explicitly
-> contemplates widening that to include alpha later. If it does, the loop bound
-> changes to 4 and byte 11 becomes a fourth slot-bearing channel — so this
-> example's last line would then be wrong. **Every formula above survives that
-> change unaltered**: only the channel loop bound moves, because `C` (bytes per
-> pixel) and `EMBEDDABLE_CHANNELS` (channels we embed into) are deliberately
-> separate quantities. Note also that `S` would grow, since more channels means
-> more slots per pixel.
-
-## Two grids over the same bytes
-
-Before the RGB example, the single most important clarification.
-
-**A word is always 32 bits. Never 24.** It is a unit of _GPU memory_, imposed by
-hardware and entirely independent of the image format: WGSL storage buffers are
-`u32`-addressed, and there is no `u8` and no `u24` scalar type. You physically
-cannot read or write three bytes. A _pixel_, by contrast, is 24 bits (RGB) or 32
-bits (RGBA) — a property of the image, not of memory.
-
-So there are two independent rulers laid over the same byte array, and a block is
-simply the first place they agree:
+Worker **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
 
 ```
-3 words  = 3 * 32 bits = 96 bits = 12 bytes
-4 pixels = 4 * 24 bits = 96 bits = 12 bytes      <- equal, therefore aligned
+firstWord = 2 * 1 = 2      firstPixel = 2 * 1 = 2      firstByte = 8
+
+localPixel = 0, channel = 0 (R):
+    localByte = 0*4 + 0 = 0      globalByte = 8       wordIndex 2, subByte 0
+    slot 0 targets channel 0, plane 0
+    streamBitIndex = 2 * 4 + 0 = 8
+
+localPixel = 0, channel = 1 (G):
+    localByte = 1                globalByte = 9       wordIndex 2, subByte 1
+    slot 1 targets channel 1, plane 1
+    streamBitIndex = 2 * 4 + 1 = 9
+
+localPixel = 0, channel = 2 (B):
+    localByte = 2                globalByte = 10      wordIndex 2, subByte 2
+    slot 2 targets channel 2, plane 0   ->  streamBitIndex = 2 * 4 + 2 = 10
+    slot 3 targets channel 2, plane 1   ->  streamBitIndex = 2 * 4 + 3 = 11
+
+byte 11 (alpha) is never visited — the channel loop ended at 2.
 ```
 
-That is why 3 words pairs with 4 pixels. (Not 3 * 24 — the word does not shrink
-to match the pixel.)
+Word 2 absorbs stream bits **8, 9, 10, 11**, derived from the number `2` alone,
+with no shared counter and no dependency on any other worker.
 
-### Do we care what a pixel looks like?
+> **Caveat — the alpha line is a today-assumption, not a law.** Byte 11 is
+> skipped only because the channel loop runs up to `EMBEDDABLE_CHANNELS`, which
+> is currently 3. `pixel-buffer.ts` explicitly contemplates widening that to
+> include alpha later. If it does, the loop bound becomes 4 and byte 11 becomes
+> a fourth slot-bearing channel, so this example's last line would be wrong.
+> **Every formula above survives that change unaltered** — only the loop bound
+> moves, because `carrierChannels` (bytes per pixel) and `EMBEDDABLE_CHANNELS`
+> (channels we embed into) are deliberately separate quantities. Note that
+> `slotsPerPixel` would also grow, since more channels means more slots.
 
-No — never its colour or appearance. We care about pixel **boundaries** for
-exactly one reason: the slot plan is defined _per pixel_. Masks say "bit 0 of R,
-bit 1 of G, bits 0-1 of B", so to apply the plan to a byte you must know **which
-channel that byte is**, which is only knowable if you know where its pixel
-started. The payload-bit formula depends on it directly:
+## Worked example 2 — RGB, and why blocks exist
 
-```
-i = pixel * S + slot
-```
-
-No pixel index, no bit index. That is the whole reason a pixel-level concept
-appears in a memory-level algorithm.
-
-### RGBA — the grids coincide
+`carrierChannels = 3`, so `wordsPerBlock = 3` and `pixelsPerBlock = 4`. Worker
+**`blockIndex = 0`** owns words 0-2, bytes 0-11, pixels 0-3:
 
 ```
-byte:    0  1  2  3  | 4  5  6  7
-         R0 G0 B0 A0 | R1 G1 B1 A1
-words:  |___word 0___|___word 1___|    32 bits each
-pixels: |__pixel 0___|__pixel 1___|    32 bits each
-                     ^ aligned here, and everywhere
+localPixel  channel  localByte   ->  wordIndex, subByte      pixel
+    0          0         0             word 0, byte 0          0
+    0          1         1             word 0, byte 1
+    0          2         2             word 0, byte 2
+    1          0         3             word 0, byte 3   ┐      1   <- straddles
+    1          1         4             word 1, byte 0   ┘
+    1          2         5             word 1, byte 1
+    2          0         6             word 1, byte 2          2
+    2          1         7             word 1, byte 3
+    2          2         8             word 2, byte 0   <- straddles again
+    3          0         9             word 2, byte 1          3
+    3          1        10             word 2, byte 2
+    3          2        11             word 2, byte 3
 ```
 
-One word happens to be one pixel — convenient, but a coincidence of 4 channels
-at 1 byte each, not something the algorithm relies on.
-
-### RGB — the grids drift apart
-
-```
-byte:    0  1  2  3  4  5  6  7  8  9  10 11 | 12
-         R0 G0 B0 R1 G1 B1 R2 G2 B2 R3 G3 B3 | R4
-words:  |__word 0__|__word 1__|__word 2__|          32 bits each
-pixels: |_pixel 0|_pixel 1|_pixel 2|_pixel 3|       24 bits each
-         ^aligned                            ^aligned again
-                  ^^^ pixel 1 spans words 0 and 1
-```
-
-They coincide at byte 0 and then not again until byte 12, because 3 and 4 are
-coprime. See "Two constraints, not one" below for what that misalignment
-actually costs — it is not what most people assume.
-
-## Worked example 2 — RGB, why the block exists
-
-`C = 3` -> `Wb = 3`, `Pb = 4`. Block **g = 0** owns words 0-2, bytes 0-11,
-pixels 0-3:
-
-```
-lp=0  ch=0 -> localByte=0   -> word 0, sub 0         pixel 0
-      ch=1 -> localByte=1   -> word 0, sub 1
-      ch=2 -> localByte=2   -> word 0, sub 2
-lp=1  ch=0 -> localByte=3   -> word 0, sub 3   |     pixel 1  <- straddles!
-      ch=1 -> localByte=4   -> word 1, sub 0   |
-      ch=2 -> localByte=5   -> word 1, sub 1
-lp=2  ch=0 -> localByte=6   -> word 1, sub 2         pixel 2
-      ch=1 -> localByte=7   -> word 1, sub 3
-      ch=2 -> localByte=8   -> word 2, sub 0   <- straddles again
-lp=3  ch=0 -> localByte=9   -> word 2, sub 1         pixel 3
-      ch=1 -> localByte=10  -> word 2, sub 2
-      ch=2 -> localByte=11  -> word 2, sub 3
-```
-
-**Pixel 1's red byte sits in word 0 while its green sits in word 1.** After 12
-bytes the pattern repeats exactly, which is why `lcm(3, 4) = 12` is the natural
-block.
+Pixel 1's red byte sits in word 0 while its green sits in word 1. After 12 bytes
+the pattern repeats exactly, which is why `lcm(3, 4) = 12` is the natural block.
 
 ### Two constraints, not one
 
@@ -256,78 +301,88 @@ distinction matters.
 
 **Races are prevented by whole _words_ alone** — any whole number of them,
 including one word per worker. Even in RGB, single-word blocks would be
-race-free: worker 0 owns bytes 0-3 (`R0 G0 B0 R1`), worker 1 owns bytes 4-7
+race-free: worker 0 would own bytes 0-3 (`R0 G0 B0 R1`), worker 1 bytes 4-7
 (`G1 B1 R2 G2`). Pixel 1's slots end up split across two workers, and that is
 harmless: each _slot_ lives in exactly one _byte_, and each byte lives in exactly
 one word, so no worker ever writes memory another worker owns.
 
-**What the LCM buys is division-freedom.** With single-word blocks, the worker
-holding byte 3 would have to discover that it is pixel 1's red channel, i.e.
-compute `floor(3 / C)` and `3 mod C`. That division by `C` is exactly the one
-TypeGPU compiles through `f32`, which stops being exact past 2^24 and silently
-corrupts large carriers. Aligning blocks to pixel boundaries replaces it with
-`firstPixel = g * Pb` — a multiplication.
+**What the block buys is division-freedom.** With single-word blocks, the worker
+holding byte 3 would have to discover that it is pixel 1's red channel — that is,
+compute `floor(3 / carrierChannels)` and `3 mod carrierChannels`. That division
+is exactly the one TypeGPU compiles through `f32`, which stops being exact past
+2^24 and silently corrupts large carriers. Aligning blocks to pixel boundaries
+replaces it with `firstPixel = blockIndex * pixelsPerBlock` — a multiplication.
 
-| constraint       | why it exists                     | satisfied by                  |
-| ---------------- | --------------------------------- | ----------------------------- |
-| whole **words**  | no two workers share a word       | any whole-word block (even 1) |
-| whole **pixels** | keeps `firstPixel = g * Pb` exact | **the LCM**                   |
+| constraint       | why it exists               | satisfied by                  |
+| ---------------- | --------------------------- | ----------------------------- |
+| whole **words**  | no two workers share a word | any whole-word block (even 1) |
+| whole **pixels** | keeps `firstPixel` exact    | **the LCM block**             |
 
-Both are required; the LCM block is simply the smallest unit that satisfies both
-at once.
+Both are required; the LCM block is simply the smallest unit satisfying both at
+once. The two failure modes differ sharply, which is worth remembering: breaking
+word-ownership gives a **race** — nondeterministic, usually caught immediately.
+Breaking pixel-alignment gives a **precision bug** — perfectly deterministic,
+invisible on small images, corrupting only large ones. The second is far more
+dangerous.
 
 ## RGB vs RGBA, side by side
 
 Both formats are the same interleaved byte array; only the stride differs.
 
-|                     | RGB (C=3)          | RGBA (C=4)                        |
-| ------------------- | ------------------ | --------------------------------- |
-| bytes               | `w*h*3`            | `w*h*4`                           |
-| block               | 3 words / 4 pixels | 1 word / 1 pixel                  |
-| invocations         | approx. `w*h / 4`  | `w*h`                             |
-| work per invocation | 4 pixels           | 1 pixel                           |
-| alpha               | does not exist     | copied through inside whole words |
-| padding             | up to 3 bytes      | never (always word-aligned)       |
-| **capacity**        | **identical**      | **identical**                     |
+|                   | RGB                          | RGBA                              |
+| ----------------- | ---------------------------- | --------------------------------- |
+| `carrierChannels` | 3                            | 4                                 |
+| bytes             | `width * height * 3`         | `width * height * 4`              |
+| block             | 3 words / 4 pixels           | 1 word / 1 pixel                  |
+| workers launched  | approx. `width * height / 4` | `width * height`                  |
+| work per worker   | 4 pixels                     | 1 pixel                           |
+| alpha             | does not exist               | copied through inside whole words |
+| padding           | up to 3 bytes                | never (always word-aligned)       |
+| **capacity**      | **identical**                | **identical**                     |
 
 Two things worth internalising.
 
 **Capacity does not depend on the channel count.** It is
-`floor(w*h*S / 8)` — `C` does not appear, because embedding only ever touches
-R/G/B. An RGBA image is 33% larger on disk and in VRAM while carrying _exactly
-the same payload_ as an RGB image of the same dimensions.
+`floor(width * height * slotsPerPixel / 8)` — `carrierChannels` does not appear,
+because embedding only ever touches R/G/B. An RGBA image is 33% larger on disk
+and in VRAM while carrying _exactly the same payload_ as an RGB image of the same
+dimensions.
 
-**The intermediary (packed) buffer is not the same length.** `carrierWords` is
-`ceil(w*h*C / 4)` words, so it scales with channels. For 1920x1080 (2,073,600
-pixels):
+**The packed buffer is not the same length.** `carrierWords` is
+`ceil(width * height * carrierChannels / 4)` words, so it does scale with
+channels. For 1920x1080 (2,073,600 pixels):
 
 - RGB: 6,220,800 bytes -> 1,555,200 words
 - RGBA: 8,294,400 bytes -> 2,073,600 words (33% more)
 
-Both carry the same maximum payload. Note the padding asymmetry: `w*h*4` is
-always divisible by 4, so RGBA never pads, whereas `w*h*3` often is not — a 3x3
-RGB image is 27 bytes -> 7 words -> 1 padding byte. Padding is sliced off on
-readback.
+Both carry the same maximum payload. Note the padding asymmetry:
+`width * height * 4` is always divisible by 4, so RGBA never pads, whereas
+`width * height * 3` often is not — a 3x3 RGB image is 27 bytes, which rounds up
+to 7 words (28 bytes), leaving 1 padding byte. Padding is sliced off on readback.
 
-The other buffers behave differently again: `stream` depends only on payload
-size (identical for both formats), `output` mirrors `carrier`, and `plan` is
-tiny (at most 48 entries) regardless.
+The other buffers behave differently again: `stream` depends only on payload size
+(identical for both formats), `output` mirrors `carrier`, and `plan` holds at
+most 48 entries regardless.
 
 ## Decode is the mirror
 
-Same skeleton, with one asymmetry: it walks a **cursor** rather than recomputing
-`i` each time, because each output byte needs 8 consecutive slots.
+Same skeleton, with one asymmetry: it advances a **cursor** rather than
+recomputing `streamBitIndex` each time, because each output byte needs 8
+consecutive slots.
 
 ```
-pixel = startPixel + g*Pb          slot = startSlot        <- host supplies both
+pixel = startPixel + blockIndex * pixelsPerBlock
+slot  = startSlot                                  <- both supplied by the host
 
-per bit:  channel   = plan.channel[slot]
-          plane     = plan.plane[slot]
-          byteIndex = pixel*C + channel
-          bit       = (carrierByte >> plane) & 1
-          slot++ ; if slot == S then { slot = 0 ; pixel++ }
+for each output bit:
+    channel   = plan[2 * slot]
+    plane     = plan[2 * slot + 1]
+    byteIndex = pixel * carrierChannels + channel
+    bit       = (carrierByte >> plane) & 1
+    slot = slot + 1
+    if slot == slotsPerPixel:  slot = 0;  pixel = pixel + 1
 ```
 
-The host computes `startPixel = floor(startByte*8 / S)` **once, in JS** — the
-single genuine division in the whole decode, kept off the GPU precisely so that
-it stays exact.
+The host computes `startPixel = floor(startByte * 8 / slotsPerPixel)` **once, in
+JavaScript** — the single genuine division in the whole decode, kept off the GPU
+precisely so that it stays exact.
