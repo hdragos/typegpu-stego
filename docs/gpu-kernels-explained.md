@@ -222,6 +222,10 @@ if (slot >= params.slotsPerPixel) {     // this pixel is used up
 Compute the start once, then only ever `+1`. This is the same cursor the CPU's
 `extractBytes` walks.
 
+The cursor is local to a single worker and never crosses workers, so extraction
+is just as parallel as embedding — at a coarser granularity.
+`gpu-parallelization.md` compares the two, with task counts.
+
 ## Where the cursor starts
 
 Decoding does not begin at the image's first bit — it begins **after the framing

@@ -199,17 +199,99 @@ Two footnotes worth keeping:
 
 - **Words don't always equal pixels.** With RGBA a word _is_ a pixel (4 bytes).
   With RGB (3 bytes/pixel) word 0 is `R0 G0 B0 R1` — it straddles two pixels.
-  Harmless, because we derive `(pixel, channel)` per byte from the global offset
-  and never assume a word is a pixel.
+  See the refinement below for how the final design handles that.
 - **`embed_word` is a pure function of `(carrier, stream, plan, k)`** — no task
   reads another's output. That purity is the license to fan it out across
   thousands of cores. It's the same property that makes a Celery task safely
   retryable and parallelizable.
 
+## One refinement: the unit is a block, not a single word
+
+The "one task per word" model above is the right mental picture, but the shipped
+kernel enlarges the unit slightly. A task owns a **block**: a small whole number
+of consecutive words.
+
+- **RGBA** — 1 word, 1 pixel. Identical to the picture above.
+- **RGB** — 3 words, 4 pixels (12 bytes).
+
+The reason is _not_ race-avoidance — single-word tasks are already race-free,
+since each byte lives in exactly one word and each word would have exactly one
+owner. The reason is arithmetic. To handle byte 3 of an RGB image, a task must
+know it is pixel 1's red channel, which means computing `byte / carrierChannels`
+— and TypeGPU compiles integer division on `u32` as **`f32` division**, exact
+only up to 2^24. On a large carrier that silently produces wrong bytes. Sizing
+blocks to `lcm(carrierChannels, 4)` makes a block's first pixel a plain multiple
+of the task index, so the division disappears.
+
+`gpu-bit-mapping.md` covers this in full, including why the two constraints
+(whole words, whole pixels) are separate things.
+
+## Is extraction parallel too?
+
+Yes — equally so, though the cursor in the extract kernel makes it look
+sequential at first glance:
+
+```ts
+slot = slot + 1;
+if (slot >= slotsPerPixel) {
+  slot = 0;
+  globalPixelIndex++;
+}
+```
+
+That running state is **local to one task**. Every task computes its own start
+from its own index — `startPixel + blockIndex * pixelsPerBlock` — and no task
+reads, waits for, or depends on another. It is the same self-contained Celery
+task as before; the cursor is just an optimisation _inside_ a block, avoiding a
+per-bit division. Sequential within a task, fully parallel across them.
+
+### The granularity does differ
+
+For 1920x1080 RGBA with default masks (`slotsPerPixel = 3`) and a full payload:
+
+|                      | embed            | extract             |
+| -------------------- | ---------------- | ------------------- |
+| block                | 1 word / 1 pixel | 3 words / 32 pixels |
+| tasks enqueued       | **2,073,600**    | **64,800**          |
+| sequential work each | ~3 bits          | **96 bits**         |
+
+Roughly **32x fewer tasks, each doing 32x more**. Total work is comparable; the
+available concurrency is not. Two causes: extraction is sized by _payload_ rather
+than carrier (with default masks the payload is at most 3/8 of the pixel count),
+and its blocks must span enough pixels to fill whole 32-bit output words.
+
+64,800 is still far more than enough to saturate a GPU, so this is a difference
+in shape rather than a problem.
+
+### One property that falls out for free
+
+Because every block starts at the _same_ `startSlot`, at inner-loop iteration
+_k_ every lane holds the identical `slot` value. So:
+
+- The rollover `if` is **lane-uniform** — all lanes branch the same way, so the
+  handcuffed-gang penalty described above never applies to it.
+- `plan[2 * slot]` resolves to the same address across all lanes, which the
+  hardware broadcasts instead of issuing separately.
+
+Neither was designed for; both fall out of the block alignment.
+
+### One likely weakness
+
+Adjacent extract tasks read carrier words **32 apart**
+(`pixelsPerBlock * carrierChannels / 4`), whereas adjacent embed tasks read
+adjacent words. Strided reads coalesce worse than contiguous ones, so extraction
+should be expected to be the more memory-bound of the two.
+
+That is an expectation, not a measurement — at the time of writing no dispatch
+has run on real hardware. If a benchmark later shows extraction lagging, this
+stride is the first place to look, and the fix would be restructuring so that
+consecutive tasks handle consecutive pixels rather than consecutive output words.
+
 ## Recap in one breath
 
-One task function (the shader), enqueued once per `u32` word via a dispatch;
-each task derives its slice from its index like a self-contained Celery task;
-each owns one output word so writes never collide (no locks); workers run
-handcuffed in gangs of ~32 lanes so we keep branches uniform; and the GPU sits
-across a pipe whose fixed toll is why tiny images stay on the CPU.
+One task function (the shader), enqueued once per block via a dispatch; each task
+derives its slice from its index like a self-contained Celery task; each owns a
+disjoint block of whole output words so writes never collide (no locks); blocks
+are sized so pixels and words line up, which keeps the index maths division-free;
+workers run handcuffed in gangs of ~32 lanes so we keep branches uniform; and the
+GPU sits across a pipe whose fixed toll is why tiny images stay on the CPU.
