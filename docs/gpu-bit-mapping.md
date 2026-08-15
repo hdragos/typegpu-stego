@@ -179,15 +179,40 @@ These are the only real divisions anywhere in the algorithm, and they are done
 where integer arithmetic is exact.
 
 ```
-bytesPerBlock  = lcm(carrierChannels, BYTES_PER_WORD)
-               = carrierChannels * BYTES_PER_WORD / gcd(carrierChannels, BYTES_PER_WORD)
+EMBED — two rulers measured in BYTES (a word is 4, a pixel is carrierChannels)
 
+bytesPerBlock  = lcm(carrierChannels, BYTES_PER_WORD)
 wordsPerBlock  = bytesPerBlock / BYTES_PER_WORD
 pixelsPerBlock = bytesPerBlock / carrierChannels
 
-  RGBA:  bytesPerBlock = lcm(4, 4) = 4    wordsPerBlock = 1   pixelsPerBlock = 1
-  RGB:   bytesPerBlock = lcm(3, 4) = 12   wordsPerBlock = 3   pixelsPerBlock = 4
+  RGBA:  lcm(4, 4) = 4 bytes    wordsPerBlock = 1   pixelsPerBlock = 1
+  RGB:   lcm(3, 4) = 12 bytes   wordsPerBlock = 3   pixelsPerBlock = 4
+
+
+EXTRACT — the same idea, two rulers measured in BITS
+          (an output word is 32, a pixel yields slotsPerPixel)
+
+bitsPerBlock   = lcm(slotsPerPixel, BITS_PER_WORD)
+wordsPerBlock  = bitsPerBlock / BITS_PER_WORD
+pixelsPerBlock = bitsPerBlock / slotsPerPixel
 ```
+
+Both sizings are a least common multiple, for the same reason: a block is where
+two rulers over the same data first coincide. Only the unit differs — bytes for
+embed, bits for extract.
+
+They differ in one important way, though. The embed block depends solely on
+`carrierChannels`, which is 3 or 4, so there are only ever **two** possible
+sizings. The extract block depends on `slotsPerPixel`, which is the number of
+bit-planes the channel masks select — so **it varies with the masks**:
+
+| masks                 | slotsPerPixel | bitsPerBlock | pixelsPerBlock | wordsPerBlock |
+| --------------------- | ------------- | ------------ | -------------- | ------------- |
+| `[1, 0, 0]`           | 1             | 32           | 32             | 1             |
+| `[1, 1, 1]` (default) | 3             | 96           | 32             | 3             |
+| `[1, 2, 3]`           | 4             | 32           | 8              | 1             |
+| `[255, 0, 0]`         | 8             | 32           | 4              | 1             |
+| `[255, 255, 255]`     | 24            | 96           | 4              | 3             |
 
 ### Block origin (multiplication only)
 

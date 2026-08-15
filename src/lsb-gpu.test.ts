@@ -113,6 +113,42 @@ describe('block sizing (the host-side divisions)', () => {
     }
   });
 
+  it('sizes both blocks as a least common multiple', () => {
+    // The block exists because two rulers over the same data only coincide at
+    // their LCM: bytes (word vs pixel) for embed, bits (word vs pixel) for extract.
+    const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+    const lcm = (a: number, b: number) => (a * b) / gcd(a, b);
+
+    for (const carrierChannels of [3, 4] as const) {
+      const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierChannels);
+      expect(wordsPerBlock * BYTES_PER_WORD).toBe(lcm(carrierChannels, BYTES_PER_WORD));
+      expect(pixelsPerBlock * carrierChannels).toBe(lcm(carrierChannels, BYTES_PER_WORD));
+    }
+
+    // slotsPerPixel is set by the channel masks, so extract blocks vary with them.
+    for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {
+      const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
+      expect(wordsPerBlock * 32).toBe(lcm(slotsPerPixel, 32));
+      expect(pixelsPerBlock * slotsPerPixel).toBe(lcm(slotsPerPixel, 32));
+    }
+  });
+
+  it('derives decode block size from the channel masks', () => {
+    // Same carrier, different masks -> different block sizing.
+    const cases: ReadonlyArray<readonly [readonly number[], number, number, number]> = [
+      // masks, slotsPerPixel, pixelsPerBlock, wordsPerBlock
+      [[1, 0, 0], 1, 32, 1],
+      [[1, 1, 1], 3, 32, 3],
+      [[1, 2, 3], 4, 8, 1],
+      [[255, 0, 0], 8, 4, 1],
+      [[255, 255, 255], 24, 4, 3],
+    ];
+    for (const [masks, slots, pixelsPerBlock, wordsPerBlock] of cases) {
+      expect(buildPlan(masks).slotChannel.length).toBe(slots);
+      expect(decodeBlockSizing(slots)).toEqual({ pixelsPerBlock, wordsPerBlock });
+    }
+  });
+
   it('sizes decode blocks to fill whole output words', () => {
     // Every slot count a plan can produce (1 bit .. all 8 planes of R, G and B).
     for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {

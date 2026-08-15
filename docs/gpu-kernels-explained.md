@@ -297,8 +297,8 @@ the cursor exists.
 ## Two subtleties
 
 **Every block starts at the same slot.** Worker 1 begins at pixel `18 + 32 = 50`,
-slot **2** — the identical slot to worker 0. That is not luck: `pixelsPerBlock` is
-chosen as `32 / gcd(slotsPerPixel, 32)` precisely so that a block's pixels yield a
+slot **2** — the identical slot to worker 0. That is not luck: `pixelsPerBlock` comes from
+`lcm(slotsPerPixel, 32)` precisely so that a block's pixels yield a
 whole number of 32-bit output words. Here 32 pixels x 3 slots = 96 bits = exactly
 3 words, so the slot alignment repeats perfectly and each worker finds its start
 by multiplication alone.
@@ -318,7 +318,7 @@ writing into a scratch buffer it owns entirely.
 | question asked             | which payload bits land in my carrier bytes? | which carrier bits make up my payload bytes?         |
 | worker owns                | a block of **image** words                   | a block of **payload** words                         |
 | position found by          | a formula, recomputed per byte               | a **cursor**, advanced one slot at a time            |
-| block sized by             | `lcm(carrierChannels, 4)`                    | `32 / gcd(slotsPerPixel, 32)` pixels                 |
+| block sized by             | `lcm(carrierChannels, 4)` **bytes**          | `lcm(slotsPerPixel, 32)` **bits**                    |
 | starts at                  | the image's first byte                       | after the framing header (`startPixel`, `startSlot`) |
 | needs an end bound         | yes (`totalBits`, `totalBytes`)              | no — the host slices the readback                    |
 | copies input through first | yes, so alpha and the tail survive           | no, every output bit is written                      |

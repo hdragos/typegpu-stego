@@ -91,38 +91,51 @@ export interface GpuLsbOptions extends LsbOptions {
 // Host-side block sizing — the only integer divisions, done in JS where exact
 // ---------------------------------------------------------------------------
 
-/** Greatest common divisor, for the least-common-multiple block sizing below. */
-function gcd(a: number, b: number): number {
-  while (b !== 0) {
-    [a, b] = [b, a % b];
+/** Greatest common divisor, via the Euclidean algorithm. */
+function gcd(first: number, second: number): number {
+  while (second !== 0) {
+    [first, second] = [second, first % second];
   }
-  return a;
+  return first;
 }
 
-/** How one embed invocation's block of work is laid out. */
+/**
+ * Least common multiple — the smallest amount of data that is a whole number of
+ * both units. Both block sizings are an LCM: the block exists precisely because
+ * two rulers over the same data only line up at their least common multiple.
+ */
+function lcm(first: number, second: number): number {
+  return (first * second) / gcd(first, second);
+}
+
+/** How one worker's block of work is laid out. */
 export interface BlockSizing {
-  /** Whole `u32` words the invocation exclusively owns. */
+  /** Whole `u32` words the worker exclusively owns. */
   readonly wordsPerBlock: number;
   /** Whole pixels those words span. */
   readonly pixelsPerBlock: number;
 }
 
 /**
- * Size the embed block so words and pixels both divide evenly into it.
+ * Size the embed block so that words and pixels both divide evenly into it.
  *
- * A `u32` word is 4 bytes and a pixel is 3 or 4, so the two only line up every
- * `lcm(channels, 4)` bytes. Making that the unit of work is what removes integer
- * division from the kernel: a block's first word and first pixel are both plain
- * multiples of the invocation index.
+ * The two rulers here are measured in **bytes**: a `u32` word is 4 bytes and a
+ * pixel is `carrierChannels` (3 or 4), so they coincide every
+ * `lcm(carrierChannels, 4)` bytes. Making that the unit of work is what removes
+ * integer division from the kernel — a block's first word and first pixel are
+ * both plain multiples of the worker index.
  *
- * - RGBA (4): 4 bytes -> 1 word, 1 pixel.
- * - RGB  (3): 12 bytes -> 3 words, 4 pixels.
+ * - RGBA (4): lcm(4, 4) = 4 bytes  -> 1 word, 1 pixel.
+ * - RGB  (3): lcm(3, 4) = 12 bytes -> 3 words, 4 pixels.
+ *
+ * Note this depends only on the channel count, so there are just two possible
+ * sizings — unlike {@link decodeBlockSizing}, which varies with the masks.
  */
-export function blockSizing(channels: number): BlockSizing {
-  const bytesPerBlock = (channels * BYTES_PER_WORD) / gcd(channels, BYTES_PER_WORD);
+export function blockSizing(carrierChannels: number): BlockSizing {
+  const bytesPerBlock = lcm(carrierChannels, BYTES_PER_WORD);
   return {
     wordsPerBlock: bytesPerBlock / BYTES_PER_WORD,
-    pixelsPerBlock: bytesPerBlock / channels,
+    pixelsPerBlock: bytesPerBlock / carrierChannels,
   };
 }
 
@@ -130,15 +143,22 @@ export function blockSizing(channels: number): BlockSizing {
  * Size the extract block so that the bits harvested from a whole number of pixels
  * fill a whole number of output `u32` words — again so the kernel needs no division.
  *
- * One pixel yields `slotsPerPixel` bits, so a block of `p` pixels yields
- * `p * slotsPerPixel` bits; choosing `p = 32 / gcd(slotsPerPixel, 32)` makes that
- * `lcm(slotsPerPixel, 32)`, a whole number of 32-bit words.
+ * Same LCM idea as {@link blockSizing}, but the two rulers are measured in
+ * **bits** rather than bytes: one pixel yields `slotsPerPixel` bits and one output
+ * word holds 32, so they coincide every `lcm(slotsPerPixel, 32)` bits.
+ *
+ * Because `slotsPerPixel` is the number of bit-planes the channel masks select,
+ * this sizing varies with the masks — anywhere from 1 to 24 slots:
+ *
+ * - masks `[1, 1, 1]` ->  3 slots: lcm(3, 32) = 96 bits -> 3 words, 32 pixels.
+ * - masks `[1, 2, 3]` ->  4 slots: lcm(4, 32) = 32 bits -> 1 word,   8 pixels.
+ * - masks `[255] * 3` -> 24 slots: lcm(24, 32) = 96 bits -> 3 words,  4 pixels.
  */
 export function decodeBlockSizing(slotsPerPixel: number): BlockSizing {
-  const pixelsPerBlock = BITS_PER_WORD / gcd(slotsPerPixel, BITS_PER_WORD);
+  const bitsPerBlock = lcm(slotsPerPixel, BITS_PER_WORD);
   return {
-    wordsPerBlock: (pixelsPerBlock * slotsPerPixel) / BITS_PER_WORD,
-    pixelsPerBlock,
+    wordsPerBlock: bitsPerBlock / BITS_PER_WORD,
+    pixelsPerBlock: bitsPerBlock / slotsPerPixel,
   };
 }
 
