@@ -227,13 +227,13 @@ const Params = gpuData.struct({
   carrierChannels: gpuData.u32,
   wordsPerBlock: gpuData.u32,
   pixelsPerBlock: gpuData.u32,
-  /** encode: total bits in the framed stream. decode: total bits to harvest. */
+  /** Encode only: total bits in the framed stream. Bits at or past this keep the carrier's value. */
   totalBits: gpuData.u32,
-  /** encode: carrier length in bytes. decode: payload length in bytes. */
+  /** Encode only: carrier length in bytes, so the last block can skip past-the-end bytes. */
   totalBytes: gpuData.u32,
   /** Words in the output buffer — the bound the kernels clamp writes to. */
   numWords: gpuData.u32,
-  /** decode only: pixel and slot the first harvested bit lives in. */
+  /** Decode only: pixel and slot the first harvested bit lives in. */
   startPixel: gpuData.u32,
   startSlot: gpuData.u32,
 });
@@ -319,11 +319,11 @@ const encodeKernel = tgpu['~unstable'].computeFn({
         if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
           continue;
         }
-        const bitIndex = globalPixelIndex * params.slotsPerPixel + slot;
-        if (bitIndex >= params.totalBits) {
+        const streamBitIndex = globalPixelIndex * params.slotsPerPixel + slot;
+        if (streamBitIndex >= params.totalBits) {
           continue;
         }
-        const streamByteIndex = bitIndex >> gpuData.u32(3);
+        const streamByteIndex = streamBitIndex >> gpuData.u32(3);
         const streamByte = byteOfWord(
           encodeLayout.$.stream[streamByteIndex >> gpuData.u32(2)]!,
           streamByteIndex & gpuData.u32(3),
@@ -331,7 +331,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
         byte = setBitPlane(
           byte,
           encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!,
-          bitOfByte(streamByte, bitIndex & gpuData.u32(7)),
+          bitOfByte(streamByte, streamBitIndex & gpuData.u32(7)),
         );
       }
       encodeLayout.$.output[globalWordIndex] = withByte(
@@ -535,6 +535,8 @@ async function decodeOnGpu(
         carrierChannels: carrierImage.channels,
         wordsPerBlock,
         pixelsPerBlock,
+        // Encode-only fields; the extract kernel does not read them, because the
+        // host slices the readback to `count` bytes.
         totalBits: count * BITS_PER_BYTE,
         totalBytes: count,
         numWords,

@@ -379,12 +379,12 @@ consecutive slots.
 
 ```
 pixel = startPixel + blockIndex * pixelsPerBlock
-slot  = startSlot                                  <- both supplied by the host
+slot             = params.startSlot                                  <- both supplied by the host
 
 for each output bit:
     channel   = plan[2 * slot]
     plane     = plan[2 * slot + 1]
-    byteIndex = pixel * carrierChannels + channel
+    carrierByteIndex = pixel * carrierChannels + channel
     bit       = (carrierByte >> plane) & 1
     slot = slot + 1
     if slot == slotsPerPixel:  slot = 0;  pixel = pixel + 1
