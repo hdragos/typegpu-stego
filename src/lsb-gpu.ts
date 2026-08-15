@@ -27,7 +27,7 @@
  * they are type-checked, share the library's real constants instead of re-typed
  * literals, and — being plain functions — can be exercised from Node. See issue #5.
  */
-import * as d from 'typegpu/data';
+import * as gpuData from 'typegpu/data';
 import tgpu from 'typegpu';
 import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCodec } from './codec';
@@ -222,20 +222,20 @@ export function withByte(word: number, subIndex: number, byte: number): number {
  * Uniform parameters for both kernels. Everything here is precomputed on the host,
  * including every value that would otherwise require a division in the shader.
  */
-const Params = d.struct({
-  slotsPerPixel: d.u32,
-  carrierChannels: d.u32,
-  wordsPerBlock: d.u32,
-  pixelsPerBlock: d.u32,
+const Params = gpuData.struct({
+  slotsPerPixel: gpuData.u32,
+  carrierChannels: gpuData.u32,
+  wordsPerBlock: gpuData.u32,
+  pixelsPerBlock: gpuData.u32,
   /** encode: total bits in the framed stream. decode: total bits to harvest. */
-  totalBits: d.u32,
+  totalBits: gpuData.u32,
   /** encode: carrier length in bytes. decode: payload length in bytes. */
-  totalBytes: d.u32,
+  totalBytes: gpuData.u32,
   /** Words in the output buffer — the bound the kernels clamp writes to. */
-  numWords: d.u32,
+  numWords: gpuData.u32,
   /** decode only: pixel and slot the first harvested bit lives in. */
-  startPixel: d.u32,
-  startSlot: d.u32,
+  startPixel: gpuData.u32,
+  startSlot: gpuData.u32,
 });
 
 /**
@@ -243,18 +243,18 @@ const Params = d.struct({
  * indices — the layout and the kernel cannot drift apart without a type error.
  */
 const encodeLayout = tgpu.bindGroupLayout({
-  carrier: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
-  stream: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
-  plan: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
-  output: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'mutable' },
+  carrier: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
+  stream: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
+  plan: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
+  output: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'mutable' },
   params: { uniform: Params },
 });
 
 /** Bindings for the extract kernel. */
 const decodeLayout = tgpu.bindGroupLayout({
-  carrier: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
-  plan: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'readonly' },
-  output: { storage: (n: number) => d.arrayOf(d.u32, n), access: 'mutable' },
+  carrier: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
+  plan: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
+  output: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'mutable' },
   params: { uniform: Params },
 });
 
@@ -269,7 +269,7 @@ const decodeLayout = tgpu.bindGroupLayout({
  * whose bit index is past the stream keep their carrier value.
  */
 const encodeKernel = tgpu['~unstable'].computeFn({
-  in: { gid: d.builtin.globalInvocationId },
+  in: { gid: gpuData.builtin.globalInvocationId },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
   const params = encodeLayout.$.params;
@@ -279,7 +279,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
 
   // Copy this block's words through, so untouched bytes (alpha, and everything
   // past the payload) keep their original values.
-  for (let localWord = d.u32(0); localWord < params.wordsPerBlock; localWord++) {
+  for (let localWord = gpuData.u32(0); localWord < params.wordsPerBlock; localWord++) {
     const wordIndex = firstWord + localWord;
     if (wordIndex < params.numWords) {
       encodeLayout.$.output[wordIndex] = encodeLayout.$.carrier[wordIndex]!;
@@ -289,43 +289,43 @@ const encodeKernel = tgpu['~unstable'].computeFn({
   // Walk this block's pixels and their embeddable channels. Both indices are
   // multiplications off the block origin, so no division is ever needed. The
   // channel loop stops before alpha, which is therefore never written.
-  for (let localPixel = d.u32(0); localPixel < params.pixelsPerBlock; localPixel++) {
-    for (let channel = d.u32(0); channel < d.u32(EMBEDDABLE_CHANNELS); channel++) {
+  for (let localPixel = gpuData.u32(0); localPixel < params.pixelsPerBlock; localPixel++) {
+    for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
       const localByte = localPixel * params.carrierChannels + channel;
-      const globalByte = firstWord * d.u32(BYTES_PER_WORD) + localByte;
+      const globalByte = firstWord * gpuData.u32(BYTES_PER_WORD) + localByte;
       if (globalByte >= params.totalBytes) {
         continue;
       }
-      const wordIndex = firstWord + (localByte >> d.u32(2));
+      const wordIndex = firstWord + (localByte >> gpuData.u32(2));
       if (wordIndex >= params.numWords) {
         continue;
       }
       const pixel = firstPixel + localPixel;
 
-      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByte & d.u32(3));
+      let byte = byteOfWord(encodeLayout.$.output[wordIndex]!, localByte & gpuData.u32(3));
       // Every slot targeting this channel contributes one payload bit.
-      for (let slot = d.u32(0); slot < params.slotsPerPixel; slot++) {
-        if (encodeLayout.$.plan[d.u32(2) * slot]! !== channel) {
+      for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
+        if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
           continue;
         }
         const bitIndex = pixel * params.slotsPerPixel + slot;
         if (bitIndex >= params.totalBits) {
           continue;
         }
-        const streamByteIndex = bitIndex >> d.u32(3);
+        const streamByteIndex = bitIndex >> gpuData.u32(3);
         const streamByte = byteOfWord(
-          encodeLayout.$.stream[streamByteIndex >> d.u32(2)]!,
-          streamByteIndex & d.u32(3),
+          encodeLayout.$.stream[streamByteIndex >> gpuData.u32(2)]!,
+          streamByteIndex & gpuData.u32(3),
         );
         byte = setBitPlane(
           byte,
-          encodeLayout.$.plan[d.u32(2) * slot + d.u32(1)]!,
-          bitOfByte(streamByte, bitIndex & d.u32(7)),
+          encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!,
+          bitOfByte(streamByte, bitIndex & gpuData.u32(7)),
         );
       }
       encodeLayout.$.output[wordIndex] = withByte(
         encodeLayout.$.output[wordIndex]!,
-        localByte & d.u32(3),
+        localByte & gpuData.u32(3),
         byte,
       );
     }
@@ -342,7 +342,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
  * pixel's slots run out — the same cursor as `extractBytes` in `lsb.ts`.
  */
 const decodeKernel = tgpu['~unstable'].computeFn({
-  in: { gid: d.builtin.globalInvocationId },
+  in: { gid: gpuData.builtin.globalInvocationId },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
   const params = decodeLayout.$.params;
@@ -352,25 +352,25 @@ const decodeKernel = tgpu['~unstable'].computeFn({
   let pixel = params.startPixel + blockIndex * params.pixelsPerBlock;
   let slot = params.startSlot;
 
-  for (let localWord = d.u32(0); localWord < params.wordsPerBlock; localWord++) {
+  for (let localWord = gpuData.u32(0); localWord < params.wordsPerBlock; localWord++) {
     const wordIndex = firstWord + localWord;
-    let word = d.u32(0);
-    for (let subByte = d.u32(0); subByte < d.u32(BYTES_PER_WORD); subByte++) {
-      let byte = d.u32(0);
-      for (let bitInByte = d.u32(0); bitInByte < d.u32(BITS_PER_BYTE); bitInByte++) {
-        const channel = decodeLayout.$.plan[d.u32(2) * slot]!;
-        const plane = decodeLayout.$.plan[d.u32(2) * slot + d.u32(1)]!;
+    let word = gpuData.u32(0);
+    for (let subByte = gpuData.u32(0); subByte < gpuData.u32(BYTES_PER_WORD); subByte++) {
+      let byte = gpuData.u32(0);
+      for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
+        const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
+        const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
         const carrierByteIndex = pixel * params.carrierChannels + channel;
         const carrierByte = byteOfWord(
-          decodeLayout.$.carrier[carrierByteIndex >> d.u32(2)]!,
-          carrierByteIndex & d.u32(3),
+          decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
+          carrierByteIndex & gpuData.u32(3),
         );
         // Most-significant bit first, mirroring how embedBytes wrote them.
-        byte = byte | (((carrierByte >> plane) & d.u32(1)) << (d.u32(7) - bitInByte));
-        slot = slot + d.u32(1);
+        byte = byte | (((carrierByte >> plane) & gpuData.u32(1)) << (gpuData.u32(7) - bitInByte));
+        slot = slot + gpuData.u32(1);
         if (slot >= params.slotsPerPixel) {
-          slot = d.u32(0);
-          pixel = pixel + d.u32(1);
+          slot = gpuData.u32(0);
+          pixel = pixel + gpuData.u32(1);
         }
       }
       word = withByte(word, subByte, byte);
@@ -402,19 +402,19 @@ async function encodeOnGpu(
     const blocks = Math.ceil(numWords / wordsPerBlock);
 
     const carrierBuffer = root
-      .createBuffer(d.arrayOf(d.u32, numWords), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), Array.from(carrierWords))
       .$usage('storage');
     // A zero-length storage buffer is invalid, so keep at least one word.
     const streamBuf = root
-      .createBuffer(d.arrayOf(d.u32, Math.max(1, streamWords.length)), [
+      .createBuffer(gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)), [
         ...streamWords,
         ...(streamWords.length === 0 ? [0] : []),
       ])
       .$usage('storage');
     const planBuf = root
-      .createBuffer(d.arrayOf(d.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
       .$usage('storage');
-    const output = root.createBuffer(d.arrayOf(d.u32, numWords)).$usage('storage');
+    const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
       .createBuffer(Params, {
         slotsPerPixel: plan.slotChannel.length,
@@ -504,12 +504,12 @@ async function decodeOnGpu(
     const startSlot = startBit % slotsPerPixel;
 
     const carrierBuffer = root
-      .createBuffer(d.arrayOf(d.u32, carrierWords.length), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), Array.from(carrierWords))
       .$usage('storage');
     const planBuf = root
-      .createBuffer(d.arrayOf(d.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
       .$usage('storage');
-    const output = root.createBuffer(d.arrayOf(d.u32, numWords)).$usage('storage');
+    const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
       .createBuffer(Params, {
         slotsPerPixel,
