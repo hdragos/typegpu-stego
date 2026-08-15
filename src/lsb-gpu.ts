@@ -219,21 +219,39 @@ export function withByte(word: number, subIndex: number, byte: number): number {
 // ---------------------------------------------------------------------------
 
 /**
- * Uniform parameters for both kernels. Everything here is precomputed on the host,
- * including every value that would otherwise require a division in the shader.
+ * Fields both kernels need. Every value here is precomputed on the host —
+ * including each one that would otherwise force a division in the shader — and
+ * the block sizes are what let a worker derive its origin by multiplication.
  */
-const Params = gpuData.struct({
+const sharedParams = {
   slotsPerPixel: gpuData.u32,
   carrierChannels: gpuData.u32,
   wordsPerBlock: gpuData.u32,
   pixelsPerBlock: gpuData.u32,
-  /** Encode only: total bits in the framed stream. Bits at or past this keep the carrier's value. */
-  totalBits: gpuData.u32,
-  /** Encode only: carrier length in bytes, so the last block can skip past-the-end bytes. */
-  totalBytes: gpuData.u32,
-  /** Words in the output buffer — the bound the kernels clamp writes to. */
+  /** Words in the output buffer — the bound each kernel clamps its writes to. */
   numWords: gpuData.u32,
-  /** Decode only: pixel and slot the first harvested bit lives in. */
+} as const;
+
+/**
+ * Uniforms for the embed kernel. The two extra fields are both end-of-data
+ * bounds: one for the payload, one for the carrier.
+ */
+const EncodeParams = gpuData.struct({
+  ...sharedParams,
+  /** Total bits in the framed stream; bits at or past this keep the carrier's value. */
+  totalBits: gpuData.u32,
+  /** Carrier length in bytes, so the final block skips any past-the-end bytes. */
+  totalBytes: gpuData.u32,
+});
+
+/**
+ * Uniforms for the extract kernel. It needs no end-of-data bound: the host sizes
+ * the output buffer and slices the readback to the payload length. Instead it
+ * needs where to start, since decoding begins after the framing header.
+ */
+const DecodeParams = gpuData.struct({
+  ...sharedParams,
+  /** Pixel and slot the first harvested bit lives in, both computed on the host. */
   startPixel: gpuData.u32,
   startSlot: gpuData.u32,
 });
@@ -247,7 +265,7 @@ const encodeLayout = tgpu.bindGroupLayout({
   stream: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   plan: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   output: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'mutable' },
-  params: { uniform: Params },
+  params: { uniform: EncodeParams },
 });
 
 /** Bindings for the extract kernel. */
@@ -255,7 +273,7 @@ const decodeLayout = tgpu.bindGroupLayout({
   carrier: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   plan: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   output: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'mutable' },
-  params: { uniform: Params },
+  params: { uniform: DecodeParams },
 });
 
 /**
@@ -435,16 +453,14 @@ async function encodeOnGpu(
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
-      .createBuffer(Params, {
+      .createBuffer(EncodeParams, {
         slotsPerPixel: plan.slotChannel.length,
         carrierChannels: carrierImage.channels,
         wordsPerBlock,
         pixelsPerBlock,
+        numWords,
         totalBits: stream.length * BITS_PER_BYTE,
         totalBytes: carrierImage.data.length,
-        numWords,
-        startPixel: 0,
-        startSlot: 0,
       })
       .$usage('uniform');
 
@@ -530,15 +546,11 @@ async function decodeOnGpu(
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
-      .createBuffer(Params, {
+      .createBuffer(DecodeParams, {
         slotsPerPixel,
         carrierChannels: carrierImage.channels,
         wordsPerBlock,
         pixelsPerBlock,
-        // Encode-only fields; the extract kernel does not read them, because the
-        // host slices the readback to `count` bytes.
-        totalBits: count * BITS_PER_BYTE,
-        totalBytes: count,
         numWords,
         startPixel,
         startSlot,
