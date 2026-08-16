@@ -143,32 +143,8 @@ export class LsbCodec implements StegoCodec {
   async decode(carrierImage: PixelBuffer): Promise<Payload> {
     assertValidPixelBuffer(carrierImage);
 
-    const framing = this.framing;
-    const storable = storableBytes(carrierImage, this.plan.slotChannel.length);
-
-    if (framing === Framing.RAW) {
-      // No length is embedded, so every selected plane is returned verbatim.
-      return extractBytes(carrierImage.data, carrierImage.channels, this.plan, 0, storable);
-    }
-
-    const header = HEADER_SIZES[framing];
-    if (storable < header) {
-      throw new MalformedStegoError('carrierImage too small to contain a header');
-    }
-
-    const headerBytes = extractBytes(
-      carrierImage.data,
-      carrierImage.channels,
-      this.plan,
-      0,
-      header,
-    );
-    const length = readFramedLength(headerBytes, framing);
-    if (length > storable - header) {
-      throw new MalformedStegoError('declared payload length is out of range');
-    }
-
-    return extractBytes(carrierImage.data, carrierImage.channels, this.plan, header, length);
+    const { startByte, count } = readPayloadExtent(carrierImage, this.plan, this.framing);
+    return extractBytes(carrierImage.data, carrierImage.channels, this.plan, startByte, count);
   }
 }
 
@@ -199,6 +175,57 @@ function validateMasks(masks: readonly number[]): void {
  */
 export function storableBytes(carrierImage: PixelBuffer, slotsPerPixel: number): number {
   return Math.floor((carrierImage.width * carrierImage.height * slotsPerPixel) / BITS_PER_BYTE);
+}
+
+/**
+ * Where the payload sits inside a carrier's embedded byte stream: the offset to
+ * start reading at, and how many bytes to read.
+ */
+export interface PayloadExtent {
+  /** Bytes of framing header to skip before the payload begins. */
+  readonly startByte: number;
+  /** Payload length in bytes. */
+  readonly count: number;
+}
+
+/**
+ * Read the framing header out of `carrierImage` and return the payload's extent.
+ *
+ * This is the whole of decode's header handling: the {@link Framing.RAW} case,
+ * the too-small-for-a-header guard, the magic/version check (via
+ * {@link readFramedLength}), and the declared-length range check. Both backends
+ * call it, so `MalformedStegoError` behaviour cannot drift between them — the GPU
+ * path parses the header on the CPU precisely because it is a handful of bytes and
+ * not worth a dispatch.
+ *
+ * Throws {@link MalformedStegoError} if the image is too small to hold a header,
+ * if the magic or version is wrong, or if the declared length runs past the end of
+ * the embeddable planes.
+ */
+export function readPayloadExtent(
+  carrierImage: PixelBuffer,
+  plan: EmbedPlan,
+  framing: Framing,
+): PayloadExtent {
+  const storable = storableBytes(carrierImage, plan.slotChannel.length);
+
+  if (framing === Framing.RAW) {
+    // No length is embedded, so every selected plane is part of the payload.
+    return { startByte: 0, count: storable };
+  }
+
+  const header = HEADER_SIZES[framing];
+  if (storable < header) {
+    throw new MalformedStegoError('carrierImage too small to contain a header');
+  }
+
+  const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
+  const length = readFramedLength(headerBytes, framing);
+  if (length > storable - header) {
+    throw new MalformedStegoError('declared payload length is out of range');
+  }
+
+  return { startByte: header, count: length };
 }
 
 /**

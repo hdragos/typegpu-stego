@@ -30,14 +30,14 @@
 import * as gpuData from 'typegpu/data';
 import tgpu from 'typegpu';
 import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
-import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCodec } from './codec';
-import { addFraming, HEADER_SIZES, readFramedLength, Framing } from './framing';
+import { CapacityExceededError, type Payload, type StegoCodec } from './codec';
+import { addFraming, Framing } from './framing';
 import { resolveGpuDevice, type GpuPreference } from './gpu';
 import {
   LsbCodec,
   buildPlan,
   storableBytes,
-  extractBytes,
+  readPayloadExtent,
   BITS_PER_BYTE,
   DEFAULT_CHANNEL_MASKS,
   type EmbedPlan,
@@ -590,23 +590,9 @@ async function decodeOnGpu(
   framing: Framing,
 ): Promise<Payload> {
   const slotsPerPixel = plan.slotChannel.length;
-  const storable = storableBytes(carrierImage, slotsPerPixel);
-
-  let startByte = 0;
-  let count = storable;
-  if (framing !== Framing.RAW) {
-    const header = HEADER_SIZES[framing];
-    if (storable < header) {
-      throw new MalformedStegoError('carrierImage too small to contain a header');
-    }
-    const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
-    const length = readFramedLength(headerBytes, framing);
-    if (length > storable - header) {
-      throw new MalformedStegoError('declared payload length is out of range');
-    }
-    startByte = header;
-    count = length;
-  }
+  // Header parsing is shared with the CPU codec, so MalformedStegoError behaviour
+  // cannot drift between backends. Only the bulk payload gather runs on the GPU.
+  const { startByte, count } = readPayloadExtent(carrierImage, plan, framing);
   if (count === 0) {
     return new Uint8Array(0);
   }
@@ -699,9 +685,10 @@ export class GpuLsbCodec implements StegoCodec {
   private readonly minGpuBytes: number;
 
   constructor(options: GpuLsbOptions, device: GPUDevice | null) {
-    // LsbCodec validates channelMasks/framing; reuse it for capacity, header
-    // parsing, and the CPU fallback so there is a single source of truth. The plan
-    // is rebuilt here (from the same defaults) to drive the kernels.
+    // LsbCodec validates channelMasks/framing and is the CPU fallback. Capacity
+    // comes from it directly; header parsing is shared through the free function
+    // readPayloadExtent, which both backends call. The plan is rebuilt here (from
+    // the same defaults) to drive the kernels.
     this.cpu = new LsbCodec(options);
     this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
     this.framing = options.framing ?? Framing.FULL;

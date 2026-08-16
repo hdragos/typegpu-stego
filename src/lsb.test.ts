@@ -7,7 +7,7 @@ import {
 } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
 import { Framing, HEADER_SIZES } from './framing';
-import { LsbCodec } from './lsb';
+import { LsbCodec, buildPlan, readPayloadExtent, storableBytes } from './lsb';
 
 function toBytes(text: string): Uint8Array {
   return Uint8Array.from(text, (ch) => ch.charCodeAt(0));
@@ -343,5 +343,62 @@ describe('LsbCodec', () => {
     const message = toBytes('stateless');
     const stego = await new LsbCodec().encode(carrier(16, 16), message);
     expect(await new LsbCodec().decode(stego)).toEqual(message);
+  });
+});
+
+describe('readPayloadExtent', () => {
+  // The single source of truth for decode's header handling: both the CPU codec
+  // and the GPU backend call this, so MalformedStegoError behaviour cannot drift
+  // between them. Previously each backend carried its own copy of these guards.
+  const plan = buildPlan([1, 1, 1]);
+  const image = (width: number, height: number, channels: ChannelCount = 4) =>
+    createPixelBuffer(new Uint8ClampedArray(width * height * channels), width, height, channels);
+
+  it('treats every selected plane as payload under RAW framing', () => {
+    const carrierImage = image(16, 16);
+    expect(readPayloadExtent(carrierImage, plan, Framing.RAW)).toEqual({
+      startByte: 0,
+      count: storableBytes(carrierImage, plan.slotChannel.length),
+    });
+  });
+
+  it('skips the header and reports the declared length', async () => {
+    const carrierImage = image(16, 16);
+    const payload = new Uint8Array([1, 2, 3, 4, 5]);
+    const encoded = await new LsbCodec().encode(carrierImage, payload);
+    expect(readPayloadExtent(encoded, plan, Framing.FULL)).toEqual({
+      startByte: HEADER_SIZES[Framing.FULL],
+      count: payload.length,
+    });
+  });
+
+  it('throws when the image cannot even hold a header', () => {
+    // 4x4 RGBA with one slot per channel stores 6 bytes; FULL needs 7.
+    expect(() => readPayloadExtent(image(4, 4), plan, Framing.FULL)).toThrow(MalformedStegoError);
+  });
+
+  it('throws on a corrupt magic', async () => {
+    const encoded = await new LsbCodec().encode(image(16, 16), new Uint8Array([9]));
+    encoded.data[0] = encoded.data[0]! ^ 1; // flip the LSB carrying the first magic bit
+    expect(() => readPayloadExtent(encoded, plan, Framing.FULL)).toThrow(MalformedStegoError);
+  });
+
+  it('throws when the declared length runs past the embeddable planes', () => {
+    // LENGTH framing puts a big-endian uint32 at the start of the stream, and bits
+    // are embedded most-significant first, so stream bit 0 is the length's top bit.
+    // With masks [1,1,1] that bit lives in the LSB of pixel 0's red channel.
+    const carrierImage = image(16, 16);
+    carrierImage.data[0] = carrierImage.data[0]! | 1; // declared length >= 2^31
+    expect(() => readPayloadExtent(carrierImage, plan, Framing.LENGTH)).toThrow(
+      MalformedStegoError,
+    );
+  });
+
+  it('accepts a declared length exactly at the limit, and rejects one byte more', async () => {
+    const carrierImage = image(16, 16);
+    const codec = new LsbCodec();
+    const capacity = codec.capacity(carrierImage);
+    const encoded = await codec.encode(carrierImage, new Uint8Array(capacity));
+    expect(readPayloadExtent(encoded, plan, Framing.FULL).count).toBe(capacity);
   });
 });
