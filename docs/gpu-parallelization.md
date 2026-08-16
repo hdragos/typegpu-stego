@@ -226,6 +226,88 @@ of the task index, so the division disappears.
 `gpu-bit-mapping.md` covers this in full, including why the two constraints
 (whole words, whole pixels) are separate things.
 
+## Grid-stride: why workers are not one-per-block
+
+There is a ceiling on how many workers a single dispatch may ask for. WebGPU caps
+each dimension at `maxComputeWorkgroupsPerDimension`, whose spec-mandated default
+is **65,535** — and `requestDevice()` with no `requiredLimits` grants exactly the
+spec defaults, not whatever the adapter could manage.
+
+That bites hard, because for RGBA a block is one pixel:
+
+```
+workgroups = ceil(pixelCount / 64)      ->  ceiling of 65,535 * 64 = 4,194,240 pixels
+```
+
+2048x2048 is 4,194,304 pixels — over by one workgroup. A 4K RGBA carrier asks for
+129,600, nearly twice the limit. The dispatch is rejected outright, so the GPU path
+would fail on exactly the images it exists to accelerate.
+
+Note this is **not** an overflow. Nothing wraps; 129,600 is an ordinary number. It
+is an API limit — a doorway too narrow, not a number that broke. (The 65,535 is
+`2^16 - 1`, a fossil of hardware command encoding, so the power-of-two smell is
+real, but it is imposed rather than arithmetic.)
+
+### The fix: a fixed pool that loops
+
+Rather than one worker per block, launch a **fixed, clamped** number of workers and
+have each loop over blocks, advancing by the size of the whole grid:
+
+```
+totalWorkerCount = numWorkgroups.x * WORKGROUP_SIZE      // the whole grid
+
+for (blockIndex = gid.x; blockIndex < blockCount; blockIndex += totalWorkerCount) {
+    ... the previous body, unchanged ...
+}
+```
+
+It is the same move you would make on a CPU: you would not spawn one thread per
+pixel to blur a 4K image, you would spawn a handful and have each walk a share.
+Worker count is now decoupled from problem size — ten blocks or ten billion, the
+same grid is launched and the loop simply runs more times.
+
+With ten blocks and three workers:
+
+```
+worker 0:  blocks 0 -> 3 -> 6 -> 9
+worker 1:  blocks 1 -> 4 -> 7
+worker 2:  blocks 2 -> 5 -> 8
+```
+
+### Why stride, and not contiguous chunks
+
+Handing each worker a contiguous slice (worker 0 takes 0-3, worker 1 takes 4-6)
+partitions the work just as correctly. The difference is what the workers touch **at
+the same instant**, since they advance in lockstep:
+
+```
+CHUNKED       step 1:  w0 -> block 0,  w1 -> block 4,  w2 -> block 8
+                       \___ three scattered addresses ___/
+
+GRID-STRIDE   step 1:  w0 -> block 0,  w1 -> block 1,  w2 -> block 2
+                       \______ adjacent, one run ______/
+              step 2:  w0 -> block 3,  w1 -> block 4,  w2 -> block 5
+                       \_________ adjacent again ______/
+```
+
+Striding keeps the workers shoulder to shoulder in memory at every step, so their
+reads coalesce into few wide transactions. That is the same coalescing property the
+embed kernel already had when it was one-worker-per-block; chunking would have
+thrown it away.
+
+### The sole-writer guarantee is untouched
+
+This matters, because sole ownership of output is the backbone of the no-atomics
+design. Worker `w` handles exactly the blocks where `blockIndex = w (mod
+totalWorkerCount)` — a clean partition with no overlaps and no gaps, so every output
+word still has exactly one writer. The partition simply happens by remainder now
+instead of by identity.
+
+Two incidental benefits: fewer, longer-lived workers mean less launch overhead, and
+each worker doing more work amortises the fixed per-dispatch cost — which is the
+right direction, since the host-side upload and readback currently dominate this
+path.
+
 ## Is extraction parallel too?
 
 Yes — equally so, though the cursor in the extract kernel makes it look

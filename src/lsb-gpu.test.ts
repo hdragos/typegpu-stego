@@ -16,6 +16,7 @@ import {
   setBitPlane,
   withByte,
   kernels,
+  workgroupCountFor,
   BYTES_PER_WORD,
 } from './lsb-gpu';
 
@@ -157,6 +158,47 @@ describe('block sizing (the host-side divisions)', () => {
       expect(Number.isInteger(wordsPerBlock)).toBe(true);
       expect(wordsPerBlock).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('dispatch sizing', () => {
+  // WebGPU caps each dispatch dimension; the spec default is 65,535. The kernels
+  // grid-stride, so the workgroup count is clamped rather than scaled with the
+  // problem — without this, encoding an RGBA carrier larger than 2048x2048 is
+  // rejected outright, which is the size range the GPU path exists for.
+  const deviceWithLimit = (maxComputeWorkgroupsPerDimension: number) =>
+    ({ limits: { maxComputeWorkgroupsPerDimension } }) as unknown as GPUDevice;
+  const defaultDevice = deviceWithLimit(65535);
+
+  it('uses one workgroup per WORKGROUP_SIZE blocks when under the limit', () => {
+    expect(workgroupCountFor(defaultDevice, 1)).toBe(1);
+    expect(workgroupCountFor(defaultDevice, 64)).toBe(1);
+    expect(workgroupCountFor(defaultDevice, 65)).toBe(2);
+    expect(workgroupCountFor(defaultDevice, 4096)).toBe(64);
+  });
+
+  it('clamps at, below and above the device limit', () => {
+    const atLimit = 65535 * 64;
+    expect(workgroupCountFor(defaultDevice, atLimit - 64)).toBe(65534);
+    expect(workgroupCountFor(defaultDevice, atLimit)).toBe(65535);
+    expect(workgroupCountFor(defaultDevice, atLimit + 1)).toBe(65535);
+    expect(workgroupCountFor(defaultDevice, atLimit * 1000)).toBe(65535);
+  });
+
+  it('never dispatches zero workgroups', () => {
+    expect(workgroupCountFor(defaultDevice, 0)).toBe(1);
+  });
+
+  it('honours an adapter that grants more than the default', () => {
+    expect(workgroupCountFor(deviceWithLimit(2147483647), 65535 * 64 + 1)).toBe(65536);
+  });
+
+  it('regression: carriers that overflowed the ungrided dispatch now clamp', () => {
+    // RGBA is one block per pixel, so blockCount is the pixel count.
+    const rgbaBlocks = (side: number) => side * side;
+    expect(workgroupCountFor(defaultDevice, rgbaBlocks(512))).toBe(4096); // was fine
+    expect(workgroupCountFor(defaultDevice, rgbaBlocks(2048))).toBe(65535); // was 65,536 -> rejected
+    expect(workgroupCountFor(defaultDevice, 3840 * 2160)).toBe(65535); // 4K: was 129,600 -> rejected
   });
 });
 

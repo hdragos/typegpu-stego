@@ -241,6 +241,30 @@ export function withByte(word: number, subIndex: number, byte: number): number {
   return (word & ~(gpuData.u32(0xff) << shift)) | (byte << shift);
 }
 
+/**
+ * How many workgroups to dispatch for `blockCount` blocks of work.
+ *
+ * WebGPU caps each dispatch dimension at `maxComputeWorkgroupsPerDimension`,
+ * whose spec-mandated default is 65,535. One workgroup per
+ * {@link WORKGROUP_SIZE} blocks would therefore break above ~4.2 million blocks
+ * — for an RGBA carrier that is one block per pixel, so encoding anything larger
+ * than 2048x2048 would be rejected outright, which is precisely the size range
+ * the GPU path exists to serve.
+ *
+ * So the count is clamped here and the kernels grid-stride over the remainder:
+ * each worker processes blocks `workerIndex`, `workerIndex + totalWorkerCount`,
+ * `workerIndex + 2 * totalWorkerCount`, and so on. Worker count is then
+ * independent of problem size and no carrier is too large.
+ *
+ * The limit is read from the device rather than hardcoded, so an adapter that
+ * grants more than the default is actually used.
+ */
+export function workgroupCountFor(device: GPUDevice, blockCount: number): number {
+  const requested = Math.ceil(blockCount / WORKGROUP_SIZE);
+  const permitted = device.limits.maxComputeWorkgroupsPerDimension;
+  return Math.max(1, Math.min(requested, permitted));
+}
+
 // ---------------------------------------------------------------------------
 // GPU resources
 // ---------------------------------------------------------------------------
@@ -257,6 +281,12 @@ const sharedParams = {
   pixelsPerBlock: gpuData.u32,
   /** Words in the output buffer — the bound each kernel clamps its writes to. */
   numWords: gpuData.u32,
+  /**
+   * Total blocks of work in this dispatch. The grid-stride loop in each kernel
+   * runs until it passes this, so it is the problem size rather than the worker
+   * count — the two are deliberately decoupled (see {@link workgroupCountFor}).
+   */
+  blockCount: gpuData.u32,
 } as const;
 
 /**
@@ -304,143 +334,171 @@ const decodeLayout = tgpu.bindGroupLayout({
 });
 
 /**
- * Embed kernel — one invocation per aligned block (see {@link blockSizing}).
+ * Embed kernel — one worker per aligned block (see {@link blockSizing}), striding
+ * across the grid so that the number of workers never depends on the carrier size.
  *
- * The invocation first copies its block's words from the carrier to the output, then
- * read-modify-writes only those words. Because blocks are disjoint and word-aligned,
- * it is the sole writer of every word it touches, so no other invocation can
- * interleave — the reason no atomics are needed. Alpha is never visited (the channel
- * loop stops at `EMBEDDABLE_CHANNELS`), so it passes through byte-exact, and bytes
- * whose bit index is past the stream keep their carrier value.
+ * For each block it owns, the worker first copies that block's words from the
+ * carrier to the output, then read-modify-writes only those words. Because blocks
+ * are disjoint and word-aligned, it is the sole writer of every word it touches,
+ * so no other worker can interleave — the reason no atomics are needed. Alpha is
+ * never visited (the channel loop stops at `EMBEDDABLE_CHANNELS`), so it passes
+ * through byte-exact, and bytes whose bit index is past the stream keep their
+ * carrier value.
  */
 const encodeKernel = tgpu['~unstable'].computeFn({
-  in: { gid: gpuData.builtin.globalInvocationId },
+  in: {
+    gid: gpuData.builtin.globalInvocationId,
+    numWorkgroups: gpuData.builtin.numWorkgroups,
+  },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
   const params = encodeLayout.$.params;
-  const blockIndex = input.gid.x;
-  const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
-  const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
+  // Every worker advances by the size of the whole grid, so consecutive workers
+  // stay on consecutive blocks at every step — which keeps their reads adjacent
+  // in memory. Handing each worker a contiguous chunk instead would partition the
+  // work just as correctly but scatter those reads.
+  const totalWorkerCount = input.numWorkgroups.x * gpuData.u32(WORKGROUP_SIZE);
 
-  // Copy this block's words through, so untouched bytes (alpha, and everything
-  // past the payload) keep their original values.
   for (
-    let localWordIndex = gpuData.u32(0);
-    localWordIndex < params.wordsPerBlock;
-    localWordIndex++
+    let blockIndex = input.gid.x;
+    blockIndex < params.blockCount;
+    blockIndex += totalWorkerCount
   ) {
-    const globalWordIndex = blockFirstWordIndex + localWordIndex;
-    if (globalWordIndex < params.numWords) {
-      encodeLayout.$.output[globalWordIndex] = encodeLayout.$.carrier[globalWordIndex]!;
+    const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
+    const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
+
+    // Copy this block's words through, so untouched bytes (alpha, and everything
+    // past the payload) keep their original values.
+    for (
+      let localWordIndex = gpuData.u32(0);
+      localWordIndex < params.wordsPerBlock;
+      localWordIndex++
+    ) {
+      const globalWordIndex = blockFirstWordIndex + localWordIndex;
+      if (globalWordIndex < params.numWords) {
+        encodeLayout.$.output[globalWordIndex] = encodeLayout.$.carrier[globalWordIndex]!;
+      }
     }
-  }
 
-  // Walk this block's pixels and their embeddable channels. Both indices are
-  // multiplications off the block origin, so no division is ever needed. The
-  // channel loop stops before alpha, which is therefore never written.
-  for (
-    let localPixelIndex = gpuData.u32(0);
-    localPixelIndex < params.pixelsPerBlock;
-    localPixelIndex++
-  ) {
-    for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
-      const localByteIndex = localPixelIndex * params.carrierChannels + channel;
-      const globalByteIndex = blockFirstWordIndex * gpuData.u32(BYTES_PER_WORD) + localByteIndex;
-      if (globalByteIndex >= params.totalBytes) {
-        continue;
-      }
-      const globalWordIndex = blockFirstWordIndex + (localByteIndex >> gpuData.u32(2));
-      if (globalWordIndex >= params.numWords) {
-        continue;
-      }
-      const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
-
-      let byte = byteOfWord(
-        encodeLayout.$.output[globalWordIndex]!,
-        localByteIndex & gpuData.u32(3),
-      );
-      // Every slot targeting this channel contributes one payload bit.
-      for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
-        if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
+    // Walk this block's pixels and their embeddable channels. Both indices are
+    // multiplications off the block origin, so no division is ever needed. The
+    // channel loop stops before alpha, which is therefore never written.
+    for (
+      let localPixelIndex = gpuData.u32(0);
+      localPixelIndex < params.pixelsPerBlock;
+      localPixelIndex++
+    ) {
+      for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
+        const localByteIndex = localPixelIndex * params.carrierChannels + channel;
+        const globalByteIndex = blockFirstWordIndex * gpuData.u32(BYTES_PER_WORD) + localByteIndex;
+        if (globalByteIndex >= params.totalBytes) {
           continue;
         }
-        const streamBitIndex = globalPixelIndex * params.slotsPerPixel + slot;
-        if (streamBitIndex >= params.totalBits) {
+        const globalWordIndex = blockFirstWordIndex + (localByteIndex >> gpuData.u32(2));
+        if (globalWordIndex >= params.numWords) {
           continue;
         }
-        const streamByteIndex = streamBitIndex >> gpuData.u32(3);
-        const streamByte = byteOfWord(
-          encodeLayout.$.stream[streamByteIndex >> gpuData.u32(2)]!,
-          streamByteIndex & gpuData.u32(3),
+        const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
+
+        let byte = byteOfWord(
+          encodeLayout.$.output[globalWordIndex]!,
+          localByteIndex & gpuData.u32(3),
         );
-        byte = setBitPlane(
+        // Every slot targeting this channel contributes one payload bit.
+        for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
+          if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
+            continue;
+          }
+          const streamBitIndex = globalPixelIndex * params.slotsPerPixel + slot;
+          if (streamBitIndex >= params.totalBits) {
+            continue;
+          }
+          const streamByteIndex = streamBitIndex >> gpuData.u32(3);
+          const streamByte = byteOfWord(
+            encodeLayout.$.stream[streamByteIndex >> gpuData.u32(2)]!,
+            streamByteIndex & gpuData.u32(3),
+          );
+          byte = setBitPlane(
+            byte,
+            encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!,
+            bitOfByte(streamByte, streamBitIndex & gpuData.u32(7)),
+          );
+        }
+        encodeLayout.$.output[globalWordIndex] = withByte(
+          encodeLayout.$.output[globalWordIndex]!,
+          localByteIndex & gpuData.u32(3),
           byte,
-          encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!,
-          bitOfByte(streamByte, streamBitIndex & gpuData.u32(7)),
         );
       }
-      encodeLayout.$.output[globalWordIndex] = withByte(
-        encodeLayout.$.output[globalWordIndex]!,
-        localByteIndex & gpuData.u32(3),
-        byte,
-      );
     }
   }
 });
 
 /**
- * Extract kernel — one invocation per aligned output block (see
- * {@link decodeBlockSizing}), sole writer of that block's output words.
+ * Extract kernel — one worker per aligned output block (see
+ * {@link decodeBlockSizing}), sole writer of that block's output words, striding
+ * across the grid on the same principle as the embed kernel.
  *
- * The host supplies the pixel/slot of the first harvested bit, so the invocation
- * starts at `startPixel + block * pixelsPerBlock` (multiplication, no division) and
- * walks the slot sequence forward, rolling to the next pixel when the current
- * pixel's slots run out — the same cursor as `extractBytes` in `lsb.ts`.
+ * The host supplies the pixel/slot of the first harvested bit, so for each block
+ * the worker starts at `startPixel + blockIndex * pixelsPerBlock` (multiplication,
+ * no division) and walks the slot sequence forward, rolling to the next pixel when
+ * the current pixel's slots run out — the same cursor as `extractBytes` in
+ * `lsb.ts`. The cursor is re-derived per block, never carried between them.
  */
 const decodeKernel = tgpu['~unstable'].computeFn({
-  in: { gid: gpuData.builtin.globalInvocationId },
+  in: {
+    gid: gpuData.builtin.globalInvocationId,
+    numWorkgroups: gpuData.builtin.numWorkgroups,
+  },
   workgroupSize: [WORKGROUP_SIZE],
 })((input) => {
   const params = decodeLayout.$.params;
-  const blockIndex = input.gid.x;
-  const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
-
-  let globalPixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
-  let slot = params.startSlot;
+  const totalWorkerCount = input.numWorkgroups.x * gpuData.u32(WORKGROUP_SIZE);
 
   for (
-    let localWordIndex = gpuData.u32(0);
-    localWordIndex < params.wordsPerBlock;
-    localWordIndex++
+    let blockIndex = input.gid.x;
+    blockIndex < params.blockCount;
+    blockIndex += totalWorkerCount
   ) {
-    const globalWordIndex = blockFirstWordIndex + localWordIndex;
-    let word = gpuData.u32(0);
+    const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
+
+    let globalPixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
+    let slot = params.startSlot;
+
     for (
-      let subByteIndex = gpuData.u32(0);
-      subByteIndex < gpuData.u32(BYTES_PER_WORD);
-      subByteIndex++
+      let localWordIndex = gpuData.u32(0);
+      localWordIndex < params.wordsPerBlock;
+      localWordIndex++
     ) {
-      let byte = gpuData.u32(0);
-      for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
-        const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
-        const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
-        const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
-        const carrierByte = byteOfWord(
-          decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
-          carrierByteIndex & gpuData.u32(3),
-        );
-        // Most-significant bit first, mirroring how embedBytes wrote them.
-        byte = byte | (((carrierByte >> plane) & gpuData.u32(1)) << (gpuData.u32(7) - bitInByte));
-        slot = slot + gpuData.u32(1);
-        if (slot >= params.slotsPerPixel) {
-          slot = gpuData.u32(0);
-          globalPixelIndex = globalPixelIndex + gpuData.u32(1);
+      const globalWordIndex = blockFirstWordIndex + localWordIndex;
+      let word = gpuData.u32(0);
+      for (
+        let subByteIndex = gpuData.u32(0);
+        subByteIndex < gpuData.u32(BYTES_PER_WORD);
+        subByteIndex++
+      ) {
+        let byte = gpuData.u32(0);
+        for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
+          const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
+          const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
+          const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
+          const carrierByte = byteOfWord(
+            decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
+            carrierByteIndex & gpuData.u32(3),
+          );
+          // Most-significant bit first, mirroring how embedBytes wrote them.
+          byte = byte | (((carrierByte >> plane) & gpuData.u32(1)) << (gpuData.u32(7) - bitInByte));
+          slot = slot + gpuData.u32(1);
+          if (slot >= params.slotsPerPixel) {
+            slot = gpuData.u32(0);
+            globalPixelIndex = globalPixelIndex + gpuData.u32(1);
+          }
         }
+        word = withByte(word, subByteIndex, byte);
       }
-      word = withByte(word, subByteIndex, byte);
-    }
-    if (globalWordIndex < params.numWords) {
-      decodeLayout.$.output[globalWordIndex] = word;
+      if (globalWordIndex < params.numWords) {
+        decodeLayout.$.output[globalWordIndex] = word;
+      }
     }
   }
 });
@@ -463,7 +521,7 @@ async function encodeOnGpu(
     const planWords = flattenPlan(plan);
     const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierImage.channels);
     const numWords = carrierWords.length;
-    const blocks = Math.ceil(numWords / wordsPerBlock);
+    const blockCount = Math.ceil(numWords / wordsPerBlock);
 
     const carrierBuffer = root
       .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), Array.from(carrierWords))
@@ -486,6 +544,7 @@ async function encodeOnGpu(
         wordsPerBlock,
         pixelsPerBlock,
         numWords,
+        blockCount,
         totalBits: stream.length * BITS_PER_BYTE,
         totalBytes: carrierImage.data.length,
       })
@@ -503,7 +562,7 @@ async function encodeOnGpu(
     root
       .createComputePipeline({ compute: encodeKernel })
       .with(bindGroup)
-      .dispatchWorkgroups(Math.ceil(blocks / WORKGROUP_SIZE));
+      .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
     const words = await output.read();
     const error = await device.popErrorScope();
@@ -558,7 +617,7 @@ async function decodeOnGpu(
     const planWords = flattenPlan(plan);
     const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
     const numWords = Math.ceil(count / BYTES_PER_WORD);
-    const blocks = Math.ceil(numWords / wordsPerBlock);
+    const blockCount = Math.ceil(numWords / wordsPerBlock);
 
     // The one division decode needs, done here in JS where it is exact.
     const startBit = startByte * BITS_PER_BYTE;
@@ -579,6 +638,7 @@ async function decodeOnGpu(
         wordsPerBlock,
         pixelsPerBlock,
         numWords,
+        blockCount,
         startPixel,
         startSlot,
       })
@@ -595,7 +655,7 @@ async function decodeOnGpu(
     root
       .createComputePipeline({ compute: decodeKernel })
       .with(bindGroup)
-      .dispatchWorkgroups(Math.ceil(blocks / WORKGROUP_SIZE));
+      .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
     const words = await output.read();
     const error = await device.popErrorScope();

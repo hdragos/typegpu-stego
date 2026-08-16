@@ -32,6 +32,11 @@ argument; the buffers are module-scope globals every worker reads directly.
 **In one sentence: for each byte I own, work out which payload bits belong in
 it, set those bits, and write it back.**
 
+Both kernels wrap everything below in a **grid-stride loop** — the worker count is
+clamped to the device's dispatch limit and each worker loops over blocks, advancing
+by the size of the whole grid. Everything that follows describes one iteration of
+that loop, i.e. one block. See `gpu-parallelization.md` for why.
+
 ## Step 0 — copy my block through
 
 ```ts

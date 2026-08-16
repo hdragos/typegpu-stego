@@ -85,6 +85,11 @@ async function main() {
     ['RGB  partial block 65x31', 65, 31, 3, [1, 1, 1], Framing.FULL],
     ['RGBA odd size 37x53', 37, 53, 4, [1, 1, 1], Framing.FULL],
     ['RGBA large 512x512', 512, 512, 4, [1, 1, 1], Framing.FULL],
+    // Carriers that exceeded maxComputeWorkgroupsPerDimension before the kernels
+    // grid-strided. RGBA is one block per pixel, so 2048x2048 asked for 65,536
+    // workgroups against a 65,535 limit, and 2560x2160 asks for 86,400.
+    ['RGBA 2048x2048 (was over the dispatch limit)', 2048, 2048, 4, [1, 1, 1], Framing.FULL],
+    ['RGBA 2560x2160 (well over the limit)', 2560, 2160, 4, [1, 1, 1], Framing.FULL],
   ];
 
   for (const [name, w, h, channels, channelMasks, framing] of matrix) {
