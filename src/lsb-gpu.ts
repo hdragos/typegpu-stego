@@ -72,6 +72,26 @@ export type Backend = (typeof Backend)[keyof typeof Backend];
  */
 export const DEFAULT_MIN_GPU_BYTES = 256 * 1024;
 
+/**
+ * Largest carrier, in bytes, the GPU path can safely accept on `device`. Above
+ * this the codec falls back to the (always-correct) CPU backend rather than
+ * failing or corrupting — the CPU path has neither limit below.
+ *
+ * Two ceilings, whichever is lower:
+ *
+ * 1. **`u32` uniforms.** `totalBits`, `totalBytes`, `numWords` and `blockCount`
+ *    are `u32`. The tightest is `totalBits = storableBytes * 8`, and
+ *    `storableBytes <= carrier bytes`, so a carrier at or beyond `2^32 / 8`
+ *    (512 MiB) would silently wrap `totalBits` and corrupt the embed bound.
+ * 2. **Storage-buffer binding size.** The carrier and output storage buffers must
+ *    each fit `maxStorageBufferBindingSize` (WebGPU's default is 128 MiB, i.e.
+ *    below the `u32` ceiling — so with default limits this is what bites first).
+ */
+export function maxGpuCarrierBytes(device: GPUDevice): number {
+  const u32BitBound = Math.floor(0xffffffff / BITS_PER_BYTE);
+  return Math.min(u32BitBound, device.limits.maxStorageBufferBindingSize);
+}
+
 /** Options for {@link createLsbCodec} / {@link GpuLsbCodec}. */
 export interface GpuLsbOptions extends LsbOptions {
   /**
@@ -751,9 +771,20 @@ export class GpuLsbCodec implements StegoCodec {
     return decodeOnGpu(this.device!, carrierImage, this.plan, this.framing);
   }
 
-  /** True when a device is present and `carrierImage` clears the size threshold. */
+  /**
+   * True when a device is present and `carrierImage` sits within the GPU's usable
+   * size window: at or above the {@link minGpuBytes} threshold (below which the
+   * round-trip overhead is not worth it) and at or below
+   * {@link maxGpuCarrierBytes} (above which the GPU path would overflow a `u32`
+   * bound or exceed the device's storage-buffer limit). Outside that window the
+   * caller falls back to the CPU codec.
+   */
   private usesGpu(carrierImage: PixelBuffer): boolean {
-    return this.device !== null && carrierImage.data.length >= this.minGpuBytes;
+    if (this.device === null) {
+      return false;
+    }
+    const bytes = carrierImage.data.length;
+    return bytes >= this.minGpuBytes && bytes <= maxGpuCarrierBytes(this.device);
   }
 }
 

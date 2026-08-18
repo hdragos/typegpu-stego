@@ -19,6 +19,7 @@ import {
   withByte,
   kernels,
   workgroupCountFor,
+  maxGpuCarrierBytes,
   BYTES_PER_WORD,
 } from './lsb-gpu';
 
@@ -35,7 +36,11 @@ function makeImage(width: number, height: number, channels: ChannelCount): Pixel
  * A stand-in device. Node has no WebGPU, so this only exercises the "a device is
  * present" branch of backend selection — never an actual dispatch.
  */
-const fakeDevice = { label: 'fake-test-device' } as unknown as GPUDevice;
+const deviceWithStorageLimit = (maxStorageBufferBindingSize: number) =>
+  ({ label: 'fake-test-device', limits: { maxStorageBufferBindingSize } }) as unknown as GPUDevice;
+
+// WebGPU's default storage-buffer binding limit; comfortably above every test image.
+const fakeDevice = deviceWithStorageLimit(128 * 1024 * 1024);
 
 const payload = new Uint8Array([0x53, 0x74, 0x65, 0x67, 0x6f, 0x21]); // "Stego!"
 
@@ -66,6 +71,13 @@ describe('backend selection', () => {
     const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
     expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // exactly 1024
     expect(codec.backendFor(makeImage(32, 32, 4))).toBe(Backend.GPU);
+  });
+
+  it('falls back to the CPU when the carrier exceeds the device storage limit', () => {
+    // A 4 KiB storage limit is smaller than a 64x64 RGBA image (16 KiB).
+    const codec = new GpuLsbCodec({ minGpuBytes: 0 }, deviceWithStorageLimit(4096));
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // 1024 B, fits
+    expect(codec.backendFor(makeImage(64, 64, 4))).toBe(Backend.CPU); // 16 KiB, over the limit
   });
 });
 
@@ -160,6 +172,24 @@ describe('block sizing (the host-side divisions)', () => {
       expect(Number.isInteger(wordsPerBlock)).toBe(true);
       expect(wordsPerBlock).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('maxGpuCarrierBytes', () => {
+  // The upper bound that keeps the GPU path off carriers it cannot handle: it must
+  // fall back to the CPU before totalBits (a u32) would wrap, and before a storage
+  // buffer would exceed the device's binding limit.
+  const withLimit = (maxStorageBufferBindingSize: number) =>
+    ({ limits: { maxStorageBufferBindingSize } }) as unknown as GPUDevice;
+
+  it('is the u32 bit-bound when storage is effectively unlimited', () => {
+    // totalBits = storableBytes * 8 must stay under 2^32, so carrier < 2^32 / 8.
+    expect(maxGpuCarrierBytes(withLimit(2 ** 40))).toBe(Math.floor(0xffffffff / 8));
+    expect(maxGpuCarrierBytes(withLimit(2 ** 40))).toBe(536870911); // ~512 MiB
+  });
+
+  it('is the storage limit when that is lower (the default 128 MiB case)', () => {
+    expect(maxGpuCarrierBytes(withLimit(128 * 1024 * 1024))).toBe(128 * 1024 * 1024);
   });
 });
 
