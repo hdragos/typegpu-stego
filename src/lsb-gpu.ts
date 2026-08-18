@@ -187,6 +187,24 @@ export function flattenPlan(plan: EmbedPlan): Uint32Array {
   return flat;
 }
 
+/**
+ * Repack a GPU readback into exactly `byteLength` bytes.
+ *
+ * `output.read()` yields a word array whose byte length is rounded up to a whole
+ * number of `u32`s, so its final word can carry up to three bytes beyond the real
+ * data — for decode, genuine bits harvested from carrier planes past the payload.
+ * `.slice()` returns an exactly-sized, owned buffer rather than a view over the
+ * padded one, so the result matches the CPU codec byte-for-byte at the
+ * `ArrayBuffer` level too: a caller reading `result.buffer.byteLength` sees the
+ * payload length, not up to three trailing carrier bytes.
+ *
+ * A free function so this repacking is unit-testable in Node, where the GPU decode
+ * path that calls it never runs.
+ */
+export function wordsToBytes(words: readonly number[], byteLength: number): Uint8Array {
+  return new Uint8Array(Uint32Array.from(words).buffer, 0, byteLength).slice();
+}
+
 // ---------------------------------------------------------------------------
 // Shared bit helpers — run on the CPU (plain calls) and on the GPU (TGSL)
 // ---------------------------------------------------------------------------
@@ -649,7 +667,7 @@ async function decodeOnGpu(
       throw new Error(`GPU validation error during decode: ${error.message}`);
     }
 
-    return new Uint8Array(Uint32Array.from(words).buffer, 0, count);
+    return wordsToBytes(words, count);
   } finally {
     root.destroy();
   }

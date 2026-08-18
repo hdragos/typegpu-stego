@@ -12,6 +12,7 @@ import {
   decodeBlockSizing,
   packBytesToWords,
   flattenPlan,
+  wordsToBytes,
   byteOfWord,
   bitOfByte,
   setBitPlane,
@@ -220,6 +221,28 @@ describe('packing helpers', () => {
   it('flattenPlan interleaves channel and bit-plane per slot', () => {
     // masks [1, 2, 3] -> slots R/bit0, G/bit1, B/bit0, B/bit1
     expect(Array.from(flattenPlan(buildPlan([1, 2, 3])))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
+  });
+});
+
+describe('wordsToBytes (GPU readback repacking)', () => {
+  it('returns exactly byteLength bytes, dropping word padding', () => {
+    // 5 payload bytes pack into 2 words; the readback's last word carries 3
+    // extra bytes (here real values, to prove they are dropped not just zeroed).
+    // Little-endian: [1,2,3,4] -> 0x04030201, [5,6,7,8] -> 0x08070605.
+    const bytes = wordsToBytes([0x04030201, 0x08070605], 5);
+    expect(Array.from(bytes)).toEqual([1, 2, 3, 4, 5]);
+    expect(bytes.length).toBe(5);
+    expect(bytes.buffer.byteLength).toBe(5); // exact — not the padded 8
+    expect(bytes.byteOffset).toBe(0);
+  });
+
+  it('is exactly sized for every remainder mod 4', () => {
+    for (let byteLength = 1; byteLength <= 12; byteLength++) {
+      const words = Array.from({ length: Math.ceil(byteLength / 4) }, (_, i) => i + 1);
+      const bytes = wordsToBytes(words, byteLength);
+      expect(bytes.length).toBe(byteLength);
+      expect(bytes.buffer.byteLength).toBe(byteLength);
+    }
   });
 });
 
