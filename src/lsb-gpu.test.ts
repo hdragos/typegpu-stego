@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import tgpu from 'typegpu';
 import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-buffer';
 import { CapacityExceededError } from './codec';
+import { GpuMode } from './gpu';
 import { LsbCodec, buildPlan } from './lsb';
 import {
   createLsbCodec,
@@ -39,7 +40,7 @@ const payload = new Uint8Array([0x53, 0x74, 0x65, 0x67, 0x6f, 0x21]); // "Stego!
 
 describe('createLsbCodec', () => {
   it('resolves to a CPU-only codec when the GPU is forced off', async () => {
-    const codec = await createLsbCodec({ gpu: 'cpu' });
+    const codec = await createLsbCodec({ gpu: GpuMode.CPU });
     expect(codec.hasGpu).toBe(false);
     expect(codec.name).toBe('lsb');
   });
@@ -70,13 +71,13 @@ describe('backend selection', () => {
 describe('CPU fallback parity', () => {
   it('encode output is byte-identical to LsbCodec', async () => {
     const carrierImage = makeImage(64, 64, 4);
-    const gpu = await createLsbCodec({ gpu: 'cpu' });
+    const gpu = await createLsbCodec({ gpu: GpuMode.CPU });
     const encoded = await gpu.encode(carrierImage, payload);
     expect(encoded.data).toEqual((await new LsbCodec().encode(carrierImage, payload)).data);
   });
 
   it('round-trips a payload', async () => {
-    const codec = await createLsbCodec({ gpu: 'cpu' });
+    const codec = await createLsbCodec({ gpu: GpuMode.CPU });
     const encoded = await codec.encode(makeImage(64, 64, 4), payload);
     expect(await codec.decode(encoded)).toEqual(payload);
   });
@@ -84,12 +85,12 @@ describe('CPU fallback parity', () => {
   it('never mutates the input image', async () => {
     const carrierImage = makeImage(16, 16, 4);
     const before = carrierImage.data.slice();
-    await (await createLsbCodec({ gpu: 'cpu' })).encode(carrierImage, payload);
+    await (await createLsbCodec({ gpu: GpuMode.CPU })).encode(carrierImage, payload);
     expect(carrierImage.data).toEqual(before);
   });
 
   it('rejects an over-capacity payload', async () => {
-    const codec = await createLsbCodec({ gpu: 'cpu' });
+    const codec = await createLsbCodec({ gpu: GpuMode.CPU });
     await expect(codec.encode(makeImage(2, 2, 4), new Uint8Array(64))).rejects.toBeInstanceOf(
       CapacityExceededError,
     );
