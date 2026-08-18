@@ -323,17 +323,17 @@ describe('LsbCodec', () => {
   });
 
   describe('decode robustness', () => {
-    it('Framing.FULL throws on an un-encoded carrierImage (magic detection)', async () => {
+    it('Framing.FULL throws on an un-encoded image (magic detection)', async () => {
       await expect(new LsbCodec().decode(blank(16, 16))).rejects.toBeInstanceOf(
         MalformedStegoError,
       );
     });
 
-    it('Framing.FULL throws on an carrierImage too small to hold a header', async () => {
+    it('Framing.FULL throws on an image too small to hold a header', async () => {
       await expect(new LsbCodec().decode(blank(2, 2))).rejects.toBeInstanceOf(MalformedStegoError);
     });
 
-    it('Framing.LENGTH cannot detect absence and decodes an empty payload from a blank carrierImage', async () => {
+    it('Framing.LENGTH cannot detect absence and decodes an empty payload from a blank image', async () => {
       const out = await new LsbCodec({ framing: Framing.LENGTH }).decode(blank(16, 16));
       expect(out).toEqual(new Uint8Array(0));
     });

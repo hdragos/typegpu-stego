@@ -81,7 +81,7 @@ describe('CPU fallback parity', () => {
     expect(await codec.decode(encoded)).toEqual(payload);
   });
 
-  it('never mutates the input carrierImage', async () => {
+  it('never mutates the input image', async () => {
     const carrierImage = makeImage(16, 16, 4);
     const before = carrierImage.data.slice();
     await (await createLsbCodec({ gpu: 'cpu' })).encode(carrierImage, payload);

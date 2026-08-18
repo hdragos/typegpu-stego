@@ -216,7 +216,7 @@ export function readPayloadExtent(
 
   const header = HEADER_SIZES[framing];
   if (storable < header) {
-    throw new MalformedStegoError('carrierImage too small to contain a header');
+    throw new MalformedStegoError('image too small to contain a header');
   }
 
   const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
