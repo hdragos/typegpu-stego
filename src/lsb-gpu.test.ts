@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import tgpu from 'typegpu';
 import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-buffer';
-import { CapacityExceededError } from './codec';
+import { CapacityExceededError, StegoError } from './codec';
 import { GpuMode } from './gpu';
 import { LsbCodec, buildPlan } from './lsb';
 import {
@@ -20,6 +20,7 @@ import {
   kernels,
   workgroupCountFor,
   maxGpuCarrierBytes,
+  GpuDispatchError,
   BYTES_PER_WORD,
 } from './lsb-gpu';
 
@@ -362,10 +363,12 @@ describe('kernels compile to WGSL', () => {
     // for operator & (u32, i32)". TypeGPU resolves it to WGSL happily — only the
     // device's shader compiler rejects it — so this check stands in for hardware.
     for (const wgsl of [encode, decode]) {
-      const body = wgsl.slice(wgsl.indexOf('fn '));
-      // Any bare integer literal not followed by `u` (and not part of an
-      // identifier, a @binding/@group attribute, or a vec/array size).
-      const bare = body.match(/(?<![\w.@(])\d+(?![\du])/g) ?? [];
+      // Strip @attr(...) first so binding/workgroup-size numbers do not count,
+      // then flag any integer literal without a `u` suffix (identifiers and vecN
+      // sizes are excluded by the leading lookbehind). The earlier form excluded
+      // `(` in the lookbehind and so missed `~(1 << plane)` — the very case here.
+      const body = wgsl.slice(wgsl.indexOf('fn ')).replace(/@\w+\([^)]*\)/g, '');
+      const bare = body.match(/(?<![\w.])\d+(?![\du])/g) ?? [];
       expect(bare).toEqual([]);
     }
   });
@@ -375,5 +378,25 @@ describe('kernels compile to WGSL', () => {
       expect(wgsl).toContain('var<storage, read> carrier');
       expect(wgsl).toContain('var<storage, read_write> output');
     }
+  });
+});
+
+describe('option validation and error types', () => {
+  it('rejects a negative or non-finite minGpuBytes', () => {
+    expect(() => new GpuLsbCodec({ minGpuBytes: -1 }, null)).toThrow(RangeError);
+    expect(() => new GpuLsbCodec({ minGpuBytes: NaN }, null)).toThrow(RangeError);
+    expect(() => new GpuLsbCodec({ minGpuBytes: Infinity }, null)).toThrow(RangeError);
+  });
+
+  it('accepts a valid minGpuBytes', () => {
+    expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
+    expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
+  });
+
+  it('GpuDispatchError is part of the StegoError hierarchy', () => {
+    const error = new GpuDispatchError('boom');
+    expect(error).toBeInstanceOf(StegoError);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toBe('GpuDispatchError');
   });
 });

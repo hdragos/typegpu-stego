@@ -30,7 +30,7 @@
 import * as gpuData from 'typegpu/data';
 import tgpu from 'typegpu';
 import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
-import { CapacityExceededError, type Payload, type StegoCodec } from './codec';
+import { CapacityExceededError, StegoError, type Payload, type StegoCodec } from './codec';
 import { addFraming, Framing } from './framing';
 import { resolveGpuDevice, type GpuPreference } from './gpu';
 import {
@@ -90,6 +90,21 @@ export const DEFAULT_MIN_GPU_BYTES = 256 * 1024;
 export function maxGpuCarrierBytes(device: GPUDevice): number {
   const u32BitBound = Math.floor(0xffffffff / BITS_PER_BYTE);
   return Math.min(u32BitBound, device.limits.maxStorageBufferBindingSize);
+}
+
+/**
+ * Thrown when a GPU dispatch fails — the device rejects the shader, a buffer, or
+ * the compute pass. Part of the {@link StegoError} hierarchy so callers can catch
+ * it distinctly rather than as a bare `Error`; the message carries the underlying
+ * GPU error. A GPU failure surfaces here rather than silently falling back to the
+ * CPU — automatic fallback happens only at device acquisition and the size
+ * threshold, never mid-dispatch.
+ */
+export class GpuDispatchError extends StegoError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GpuDispatchError';
+  }
 }
 
 /** Options for {@link createLsbCodec} / {@link GpuLsbCodec}. */
@@ -605,7 +620,7 @@ async function encodeOnGpu(
     const words = await output.read();
     const error = await device.popErrorScope();
     if (error) {
-      throw new Error(`GPU validation error during encode: ${error.message}`);
+      throw new GpuDispatchError(`GPU validation error during encode: ${error.message}`);
     }
 
     const bytes = new Uint8Array(Uint32Array.from(words).buffer, 0, carrierImage.data.length);
@@ -684,7 +699,7 @@ async function decodeOnGpu(
     const words = await output.read();
     const error = await device.popErrorScope();
     if (error) {
-      throw new Error(`GPU validation error during decode: ${error.message}`);
+      throw new GpuDispatchError(`GPU validation error during decode: ${error.message}`);
     }
 
     return wordsToBytes(words, count);
@@ -731,7 +746,11 @@ export class GpuLsbCodec implements StegoCodec {
     this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
     this.framing = options.framing ?? Framing.FULL;
     this.device = device;
-    this.minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
+    const minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
+    if (!Number.isFinite(minGpuBytes) || minGpuBytes < 0) {
+      throw new RangeError(`minGpuBytes must be a non-negative finite number, got ${minGpuBytes}`);
+    }
+    this.minGpuBytes = minGpuBytes;
   }
 
   /** Whether a GPU device was acquired for this codec. */
