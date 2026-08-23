@@ -3,9 +3,15 @@ import { CapacityExceededError, MalformedStegoError, type Payload, type StegoCod
 import { addFraming, HEADER_SIZES, readFramedLength, Framing } from './framing';
 
 /** Bits (and therefore bit-planes) in a byte. */
-const BITS_PER_BYTE = 8;
+export const BITS_PER_BYTE = 8;
 /** Largest valid per-channel mask: every one of the byte's bit-planes selected. */
 const MAX_MASK = (1 << BITS_PER_BYTE) - 1;
+
+/**
+ * Default per-channel masks: the single least-significant bit of R, G, and B.
+ * Shared by the CPU codec and the GPU backend so both default identically.
+ */
+export const DEFAULT_CHANNEL_MASKS: readonly number[] = [1, 1, 1];
 
 /** Configuration for {@link LsbCodec}. Every field has a sensible default. */
 export interface LsbOptions {
@@ -65,7 +71,7 @@ export interface LsbOptions {
  * loops, `slot` is which cup in the current carton, and `pixelByteOffset` is
  * where that carton begins in `data`.
  */
-interface EmbedPlan {
+export interface EmbedPlan {
   readonly slotChannel: number[];
   readonly slotPlane: number[];
 }
@@ -89,7 +95,7 @@ export class LsbCodec implements StegoCodec {
   private readonly framing: Framing;
 
   constructor(options: LsbOptions = {}) {
-    const masks = options.channelMasks ?? [1, 1, 1];
+    const masks = options.channelMasks ?? DEFAULT_CHANNEL_MASKS;
     validateMasks(masks);
 
     const framing = options.framing ?? Framing.FULL;
@@ -104,14 +110,17 @@ export class LsbCodec implements StegoCodec {
     this.framing = framing;
   }
 
-  /** Usable payload capacity of `image`, in bytes, net of the framing header. */
-  capacity(image: PixelBuffer): number {
-    assertValidPixelBuffer(image);
-    return Math.max(0, this.storableBytes(image) - HEADER_SIZES[this.framing]);
+  /** Usable payload capacity of `carrierImage`, in bytes, net of the framing header. */
+  capacity(carrierImage: PixelBuffer): number {
+    assertValidPixelBuffer(carrierImage);
+    return Math.max(
+      0,
+      storableBytes(carrierImage, this.plan.slotChannel.length) - HEADER_SIZES[this.framing],
+    );
   }
 
-  async encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
-    assertValidPixelBuffer(image);
+  async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
+    assertValidPixelBuffer(carrierImage);
 
     // The full framed stream (header + payload) must fit in the carrier, not
     // just the payload. Checking the stream — rather than `payload.length` vs.
@@ -119,47 +128,23 @@ export class LsbCodec implements StegoCodec {
     // which `capacity()` clamps to 0 and would otherwise let an empty payload
     // slip through (mirrors decode's `storable < header` guard).
     const stream = addFraming(payload, this.framing);
-    if (stream.length > this.storableBytes(image)) {
-      throw new CapacityExceededError(payload.length, this.capacity(image));
+    if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
+      throw new CapacityExceededError(payload.length, this.capacity(carrierImage));
     }
 
     // Copy first: the caller's buffer is never mutated, and copying the whole
     // array preserves the alpha bytes byte-exact for free.
-    const data = new Uint8ClampedArray(image.data);
-    embedBytes(data, image.channels, this.plan, stream);
+    const data = new Uint8ClampedArray(carrierImage.data);
+    embedBytes(data, carrierImage.channels, this.plan, stream);
 
-    return { ...image, data };
+    return { ...carrierImage, data };
   }
 
-  async decode(image: PixelBuffer): Promise<Payload> {
-    assertValidPixelBuffer(image);
+  async decode(carrierImage: PixelBuffer): Promise<Payload> {
+    assertValidPixelBuffer(carrierImage);
 
-    const framing = this.framing;
-    const storable = this.storableBytes(image);
-
-    if (framing === Framing.RAW) {
-      // No length is embedded, so every selected plane is returned verbatim.
-      return extractBytes(image.data, image.channels, this.plan, 0, storable);
-    }
-
-    const header = HEADER_SIZES[framing];
-    if (storable < header) {
-      throw new MalformedStegoError('image too small to contain a header');
-    }
-
-    const headerBytes = extractBytes(image.data, image.channels, this.plan, 0, header);
-    const length = readFramedLength(headerBytes, framing);
-    if (length > storable - header) {
-      throw new MalformedStegoError('declared payload length is out of range');
-    }
-
-    return extractBytes(image.data, image.channels, this.plan, header, length);
-  }
-
-  /** Total bytes embeddable in `image` across all selected planes, before framing. */
-  private storableBytes(image: PixelBuffer): number {
-    const slotsPerPixel = this.plan.slotChannel.length;
-    return Math.floor((image.width * image.height * slotsPerPixel) / BITS_PER_BYTE);
+    const { startByte, count } = readPayloadExtent(carrierImage, this.plan, this.framing);
+    return extractBytes(carrierImage.data, carrierImage.channels, this.plan, startByte, count);
   }
 }
 
@@ -183,10 +168,71 @@ function validateMasks(masks: readonly number[]): void {
 }
 
 /**
+ * Total bytes embeddable in `carrierImage` across all selected bit-planes, before any
+ * framing header. `slotsPerPixel` is the number of payload bits carried per
+ * pixel (a plan's slot count). A free function so the CPU codec and the GPU
+ * backend derive capacity from the exact same formula.
+ */
+export function storableBytes(carrierImage: PixelBuffer, slotsPerPixel: number): number {
+  return Math.floor((carrierImage.width * carrierImage.height * slotsPerPixel) / BITS_PER_BYTE);
+}
+
+/**
+ * Where the payload sits inside a carrier's embedded byte stream: the offset to
+ * start reading at, and how many bytes to read.
+ */
+export interface PayloadExtent {
+  /** Bytes of framing header to skip before the payload begins. */
+  readonly startByte: number;
+  /** Payload length in bytes. */
+  readonly count: number;
+}
+
+/**
+ * Read the framing header out of `carrierImage` and return the payload's extent.
+ *
+ * This is the whole of decode's header handling: the {@link Framing.RAW} case,
+ * the too-small-for-a-header guard, the magic/version check (via
+ * {@link readFramedLength}), and the declared-length range check. Both backends
+ * call it, so `MalformedStegoError` behaviour cannot drift between them — the GPU
+ * path parses the header on the CPU precisely because it is a handful of bytes and
+ * not worth a dispatch.
+ *
+ * Throws {@link MalformedStegoError} if the image is too small to hold a header,
+ * if the magic or version is wrong, or if the declared length runs past the end of
+ * the embeddable planes.
+ */
+export function readPayloadExtent(
+  carrierImage: PixelBuffer,
+  plan: EmbedPlan,
+  framing: Framing,
+): PayloadExtent {
+  const storable = storableBytes(carrierImage, plan.slotChannel.length);
+
+  if (framing === Framing.RAW) {
+    // No length is embedded, so every selected plane is part of the payload.
+    return { startByte: 0, count: storable };
+  }
+
+  const header = HEADER_SIZES[framing];
+  if (storable < header) {
+    throw new MalformedStegoError('image too small to contain a header');
+  }
+
+  const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
+  const length = readFramedLength(headerBytes, framing);
+  if (length > storable - header) {
+    throw new MalformedStegoError('declared payload length is out of range');
+  }
+
+  return { startByte: header, count: length };
+}
+
+/**
  * Expand the per-channel masks into per-pixel bit slots: for each pixel, red's
  * selected planes first, then green's, then blue's, each in ascending bit order.
  */
-function buildPlan(masks: readonly number[]): EmbedPlan {
+export function buildPlan(masks: readonly number[]): EmbedPlan {
   const slotChannel: number[] = [];
   const slotPlane: number[] = [];
   for (let channel = 0; channel < EMBEDDABLE_CHANNELS; channel++) {
@@ -210,7 +256,7 @@ function buildPlan(masks: readonly number[]): EmbedPlan {
  */
 function embedBytes(
   data: Uint8ClampedArray,
-  imageChannels: number,
+  carrierChannels: number,
   plan: EmbedPlan,
   bytesToEmbed: Uint8Array,
 ): void {
@@ -242,7 +288,7 @@ function embedBytes(
       data[offset] = (data[offset]! & (~(1 << plane) & 0xff)) | (value << plane);
       if (++slot === slotsPerPixel) {
         slot = 0;
-        pixelByteOffset += imageChannels;
+        pixelByteOffset += carrierChannels;
       }
     }
   }
@@ -254,9 +300,9 @@ function embedBytes(
  * {@link embedBytes}, walking the same slot sequence; its starting position is
  * derived once from `startByte`, not per bit.
  */
-function extractBytes(
+export function extractBytes(
   data: Uint8ClampedArray,
-  imageChannels: number,
+  carrierChannels: number,
   plan: EmbedPlan,
   startByte: number,
   count: number,
@@ -266,7 +312,7 @@ function extractBytes(
 
   const startBit = startByte * BITS_PER_BYTE;
   let slot = startBit % slotsPerPixel;
-  let pixelByteOffset = Math.floor(startBit / slotsPerPixel) * imageChannels;
+  let pixelByteOffset = Math.floor(startBit / slotsPerPixel) * carrierChannels;
 
   for (let j = 0; j < count; j++) {
     let byte = 0;
@@ -278,7 +324,7 @@ function extractBytes(
       byte |= ((data[offset]! >> plane) & 1) << b;
       if (++slot === slotsPerPixel) {
         slot = 0;
-        pixelByteOffset += imageChannels;
+        pixelByteOffset += carrierChannels;
       }
     }
     out[j] = byte;

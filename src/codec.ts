@@ -22,18 +22,18 @@ export interface Encoder {
   readonly name: string;
 
   /**
-   * Largest payload, in bytes, that `image` can carry with this codec —
+   * Largest payload, in bytes, that `carrierImage` can carry with this codec —
    * already net of any internal framing/header overhead. Check a payload
    * against it before calling {@link Encoder.encode}.
    */
-  capacity(image: PixelBuffer): number;
+  capacity(carrierImage: PixelBuffer): number;
 
   /**
-   * Resolve to a new carrier with `payload` embedded; the input `image` is
+   * Resolve to a new carrier with `payload` embedded; the input `carrierImage` is
    * never mutated. Rejects with {@link CapacityExceededError} if the payload
    * does not fit.
    */
-  encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer>;
+  encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer>;
 }
 
 /** Extracts a payload previously embedded by the matching {@link Encoder}. */
@@ -42,12 +42,12 @@ export interface Decoder {
   readonly name: string;
 
   /**
-   * Recover the embedded payload from a stego `image`. Its length comes from
+   * Recover the embedded payload from a stego `carrierImage`. Its length comes from
    * the algorithm's own framing, so no size hint is required. Rejects with
    * {@link MalformedStegoError} when no valid payload is present — the image
    * was never encoded, or was corrupted / recompressed.
    */
-  decode(image: PixelBuffer): Promise<Payload>;
+  decode(carrierImage: PixelBuffer): Promise<Payload>;
 }
 
 /**

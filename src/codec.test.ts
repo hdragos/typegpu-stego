@@ -15,28 +15,28 @@ import {
 class MockCodec implements StegoCodec {
   readonly name = 'mock';
 
-  capacity(image: PixelBuffer): number {
-    return Math.floor(embeddableSampleCount(image) / 8);
+  capacity(carrierImage: PixelBuffer): number {
+    return Math.floor(embeddableSampleCount(carrierImage) / 8);
   }
 
-  async encode(image: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
-    const available = this.capacity(image);
+  async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
+    const available = this.capacity(carrierImage);
     if (payload.length > available) {
       throw new CapacityExceededError(payload.length, available);
     }
     // Immutable: operate on a copy, never the caller's buffer.
-    return { ...image, data: new Uint8ClampedArray(image.data) };
+    return { ...carrierImage, data: new Uint8ClampedArray(carrierImage.data) };
   }
 
-  async decode(image: PixelBuffer): Promise<Payload> {
-    if (image.channels < 3) {
+  async decode(carrierImage: PixelBuffer): Promise<Payload> {
+    if (carrierImage.channels < 3) {
       throw new MalformedStegoError();
     }
     return new Uint8Array();
   }
 }
 
-function image(w: number, h: number, channels: 3 | 4 = 4): PixelBuffer {
+function carrierImage(w: number, h: number, channels: 3 | 4 = 4): PixelBuffer {
   return createPixelBuffer(new Uint8ClampedArray(w * h * channels), w, h, channels);
 }
 
@@ -48,7 +48,7 @@ describe('StegoCodec interface (via MockCodec)', () => {
 
   it('encode returns a new buffer without mutating the input', async () => {
     const codec = new MockCodec();
-    const carrier = image(4, 4);
+    const carrier = carrierImage(4, 4);
     const result = await codec.encode(carrier, new Uint8Array([1, 2, 3]));
     expect(result.data).not.toBe(carrier.data);
     expect(result.width).toBe(carrier.width);
@@ -58,7 +58,7 @@ describe('StegoCodec interface (via MockCodec)', () => {
 
   it('encode rejects when the payload exceeds capacity', async () => {
     const codec = new MockCodec();
-    const carrier = image(2, 2); // capacity = floor(2 * 2 * 3 / 8) = 1 byte
+    const carrier = carrierImage(2, 2); // capacity = floor(2 * 2 * 3 / 8) = 1 byte
     await expect(codec.encode(carrier, new Uint8Array(2))).rejects.toBeInstanceOf(
       CapacityExceededError,
     );
@@ -66,7 +66,7 @@ describe('StegoCodec interface (via MockCodec)', () => {
 
   it('decode resolves to a payload', async () => {
     const codec = new MockCodec();
-    const out = await codec.decode(image(2, 2));
+    const out = await codec.decode(carrierImage(2, 2));
     expect(out).toBeInstanceOf(Uint8Array);
   });
 });
