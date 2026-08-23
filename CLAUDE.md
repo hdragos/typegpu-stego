@@ -5,6 +5,14 @@ Repo-specific instructions for the `typegpu-stego` library — an isomorphic
 encode/decode and automatic CPU fallback. This file is committed, so it covers
 the **code**: conventions and how to review changes.
 
+As **GENERAL RULE**, use plain english when explaining concepts. Do not make assumptions
+about what the user knows and doesn't know. The only assumptions that should be made are
+the fact that the user is at least familiar with basic DSA concepts (like bitwise operations,
+hash maps, lists, graphs, DFS, BFS, tries, backtracking, enums, structs, OOP).
+
+When prompted to explain concepts or code, use the Microsoft Writing Style Guide and if not
+possible revert back to plain-english
+
 ## Coding conventions
 
 **Isomorphic & dependency-light**
@@ -69,6 +77,18 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
 - Make sure that all tests run and pass before pushing any code. The user
   cand forego this either by force pushing the code themselves or by asking
   specifically to ignore failed tests.
+
+** Pull-requests **
+- PRs have 3 general sizes
+  1. 0 - 50 lines => Tiny
+  2. 50 - 250 lines => Small
+  3. 250 - 500 lines => Regular
+  4. 500 - 1000 lines => Large
+  5. 1000+ lines => Colossal
+- Avoid opening Colossal PRs. They are hard for review and take a lot of time.
+- If a PR would be Colossal, please suggest breaking it down by logical components
+  (Example, if a PR implements an abstract base class and the concrete implementation,
+   it can be easily split into 2 PRs)
 
 **Review workflow**
 
