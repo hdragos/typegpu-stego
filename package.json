@@ -30,7 +30,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "tsc --noEmit",
-    "verify:node": "pnpm build && node bench/verify-node.mjs"
+    "verify:node": "pnpm build && node benchmark/verify-node.mjs"
   },
   "keywords": [
     "steganography",

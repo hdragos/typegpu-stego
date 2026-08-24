@@ -1,0 +1,122 @@
+# Benchmarking the GPU backend
+
+How to run the CPU-vs-GPU benchmark, and the correctness proof it depends on,
+headless in Node using [Dawn](https://dawn.googlesource.com/dawn) — and how to set
+that up on an Apple (M2) and an NVIDIA (RTX) machine.
+
+The benchmark itself — the size sweeps, timing, and memory reporting — is tracked
+in issue #17. This document covers the **Dawn setup** it runs on, which exists
+today.
+
+## Why Node + Dawn, not the browser
+
+- **Scriptable**, with no browser automation.
+- **Measures host memory** (`process.memoryUsage`), which the browser cannot.
+- **Faithful to Chrome.** Chrome _is_ Dawn, so the numbers reflect Chrome on each
+  platform (Metal on the Mac, D3D12 or Vulkan on the RTX). They do **not** reflect
+  Safari — that is WebKit's own implementation.
+
+The browser harness in `verify/` remains the way to check real browser overhead and
+Safari when that matters.
+
+## Setup
+
+It is one devDependency, `webgpu`. `pnpm install` pulls it, and its tarball bundles
+a prebuilt Dawn binary for every supported platform, so there is **no download and
+no compile**:
+
+| platform            | bundled prebuilt   | Dawn backend |
+| ------------------- | ------------------ | ------------ |
+| macOS (arm64 / x64) | `darwin-universal` | Metal        |
+| Windows x64         | `win32-x64`        | D3D12        |
+| Linux x64           | `linux-x64`        | Vulkan       |
+| Linux arm64         | `linux-arm64`      | Vulkan       |
+
+Only **x64** Windows and Linux are covered, which is right for a desktop RTX box.
+The package picks the binary for the current platform automatically at load time.
+On macOS its postinstall only strips a Gatekeeper quarantine attribute _if present_;
+on a command-line install there is none, so it is a no-op — which is why `webgpu`
+does not need to be listed in `onlyBuiltDependencies`.
+
+At run time you need a real GPU driver (a given on any dev machine or the RTX box)
+and no sandbox blocking GPU access.
+
+## Running
+
+Always confirm correctness before trusting any timing:
+
+```bash
+pnpm verify:node
+```
+
+This builds the library and runs `benchmark/verify-node.mjs`, which asserts that GPU
+output is byte-identical to the CPU codec across RGBA, RGB, and a partial block. It
+prints the adapter it ran on and exits non-zero on any mismatch. On an M2 Pro it
+reports `apple/apple-m2-pro (metal-3)` and passes 3/3.
+
+The benchmark harness itself (sweeps, timing, memory) is tracked in #17 and will
+plug into the same device helper below.
+
+## Acquiring the device
+
+All Node tooling gets its device from `benchmark/device.mjs`:
+
+```js
+import { getDawnDevice, formatIdentity } from './device.mjs';
+
+const { device, identity } = await getDawnDevice(); // hardware, high-performance
+console.log(formatIdentity(identity));
+// const { device } = await getDawnDevice({ backend: 'vulkan' }); // pin a backend
+```
+
+`getDawnDevice`:
+
+- installs WebGPU's global constants onto `globalThis` (Node lacks them; TypeGPU
+  needs them — see the gotchas below),
+- pins Dawn's native instance for the process lifetime (also below),
+- reads `adapter.info` field by field, and
+- **throws on a software adapter** — a benchmark on a software rasterizer reports
+  meaningless numbers, so it refuses rather than produce them.
+
+Inject the returned device into the codec the same way any consumer would:
+`createLsbCodec({ gpu: device })`.
+
+## Per-platform notes
+
+- **macOS (M2):** Metal. Verified — `pnpm verify:node` passes 3/3.
+- **NVIDIA RTX:** Windows uses D3D12, Linux uses Vulkan. The prebuilt is bundled, so
+  setup is the same `pnpm install`. If a machine exposes more than one backend, pin
+  it — `getDawnDevice({ backend: 'd3d12' })` or `{ backend: 'vulkan' }` — and record
+  which, since the two can give different numbers. Not yet run on hardware from this
+  repo; the first RTX run is expected to work but must be confirmed there.
+
+## Reproducibility
+
+For an M2-vs-RTX comparison to mean anything:
+
+- pin the `webgpu` and Node versions, and record both;
+- record the full adapter identity per run (`formatIdentity` gives it);
+- run on hardware only — the software-adapter guard enforces this;
+- note that headless CI runners have no GPU, so they fall back to software or fail.
+  Benchmarking needs a real machine — a self-hosted GPU runner, or a manual run per
+  release.
+
+## Two Node-specific gotchas (why the helper does what it does)
+
+Do not "simplify" these away — the headless proof segfaulted without them:
+
+1. **Global constants.** The browser exposes `GPUBufferUsage`, `GPUMapMode`, and
+   friends ambiently; Node does not, and TypeGPU references them by bare name. The
+   helper installs `webgpu`'s globals onto `globalThis` at import.
+2. **Instance lifetime.** Dawn's native GPU instance must outlive every device made
+   from it. Callers keep only the `device`, so without a reference the instance is
+   garbage-collected mid-use and the process crashes. The helper pins the instance
+   for the process lifetime.
+
+## Boundary
+
+This is all dev-only. `webgpu` is a devDependency and never enters the published
+package (`files: ["dist"]`), and the library keeps no GPU-native runtime dependency.
+A consumer who wants the GPU path in Node installs a WebGPU implementation
+themselves and injects the device through the `gpu` option — the same interface the
+browser satisfies natively.
