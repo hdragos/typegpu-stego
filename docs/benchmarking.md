@@ -102,8 +102,24 @@ Inject the returned device into the codec the same way any consumer would:
 - **NVIDIA RTX:** Windows uses D3D12, Linux uses Vulkan. The prebuilt is bundled, so
   setup is the same `pnpm install`. If a machine exposes more than one backend, pin
   it — `getDawnDevice({ backend: 'd3d12' })` or `{ backend: 'vulkan' }` — and record
-  which, since the two can give different numbers. Not yet run on hardware from this
-  repo; the first RTX run is expected to work but must be confirmed there.
+  which, since the two can give different numbers.
+
+  > **⚠️ Unverified.** Nothing in this repo has run on an NVIDIA GPU yet. Everything
+  > below the Apple line is reasoned from the package contents, not observed, so
+  > treat the first RTX run as a test of this setup rather than a routine execution.
+  >
+  > Two things specifically need confirming there:
+  >
+  > 1. **The software-adapter guard.** It has never actually rejected anything —
+  >    Dawn on the Mac declines `forceFallbackAdapter`, so the refusal path is
+  >    unexercised. On a machine with no usable GPU (or a headless runner) it should
+  >    throw rather than return a device. If it silently returns one, the guard is
+  >    still wrong and any numbers from that run are meaningless.
+  > 2. **Backend selection.** Confirm which backend Dawn picks by default and that
+  >    the `backend` option overrides it, then record the choice alongside results.
+  >
+  > Run `pnpm verify:node` first: correctness must pass on that hardware before any
+  > timing is worth collecting.
 
 ## Reproducibility
 
