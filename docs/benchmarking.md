@@ -62,11 +62,13 @@ plug into the same device helper below.
 All Node tooling gets its device from `benchmark/device.mjs`:
 
 ```js
-import { getDawnDevice, formatIdentity } from './device.mjs';
+import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 
 const { device, identity } = await getDawnDevice(); // hardware, high-performance
 console.log(formatIdentity(identity));
 // const { device } = await getDawnDevice({ backend: 'vulkan' }); // pin a backend
+
+releaseDawnDevice(); // required — see below
 ```
 
 `getDawnDevice`:
@@ -76,7 +78,20 @@ console.log(formatIdentity(identity));
 - pins Dawn's native instance for the process lifetime (also below),
 - reads `adapter.info` field by field, and
 - **throws on a software adapter** — a benchmark on a software rasterizer reports
-  meaningless numbers, so it refuses rather than produce them.
+  meaningless numbers, so it refuses rather than produce them. The authoritative
+  signal is `adapter.info.isFallbackAdapter`; note the adapter object itself has no
+  `isFallbackAdapter` property in Dawn, so a check against `adapter.isFallbackAdapter`
+  reads `undefined` and silently never fires. Known software-rasterizer names are a
+  secondary heuristic, and the flag is recorded in the identity so a result file
+  proves it came from hardware, and
+- memoises the device, so repeat calls reuse one Dawn instance.
+
+**Call `releaseDawnDevice()` when the script finishes.** While a Dawn device is
+alive it holds handles open and Node never exits, so a script that just falls off
+the end hangs forever — which in CI reads as a silent timeout rather than a failure.
+Destroying the device releases those handles and lets the process exit naturally;
+prefer it to `process.exit()`, which would also discard pending output. Set
+`process.exitCode` if you need a non-zero status.
 
 Inject the returned device into the codec the same way any consumer would:
 `createLsbCodec({ gpu: device })`.

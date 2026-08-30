@@ -3,7 +3,7 @@
 // builds first so the TGSL kernels carry their compiled metadata (importing src/
 // directly would skip the unplugin-typegpu transform and the kernels would fail).
 
-import { getDawnDevice, formatIdentity } from './device.mjs';
+import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 import { createLsbCodec, LsbCodec, createPixelBuffer } from '../dist/index.js';
 
 const makeImage = (width, height, channels) => {
@@ -44,4 +44,9 @@ for (const [name, width, height, channels] of CASES) {
 }
 
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
-process.exit(failed === 0 ? 0 : 1);
+
+// Release the GPU device rather than calling process.exit(): a live Dawn device
+// keeps handles open and Node would never exit on its own. Setting exitCode lets
+// the process end naturally with the right status once everything is flushed.
+releaseDawnDevice();
+process.exitCode = failed === 0 ? 0 : 1;
