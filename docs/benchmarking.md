@@ -54,8 +54,88 @@ output is byte-identical to the CPU codec across RGBA, RGB, and a partial block.
 prints the adapter it ran on and exits non-zero on any mismatch. On an M2 Pro it
 reports `apple/apple-m2-pro (metal-3)` and passes 3/3.
 
-The benchmark harness itself (sweeps, timing, memory) is tracked in #17 and will
-plug into the same device helper below.
+### The benchmark
+
+```bash
+pnpm benchmark                                    # quick profile
+pnpm benchmark -- --profile full                  # the whole matrix
+```
+
+Writes `benchmark/results/<profile>.json` (the source of truth) and a Markdown
+report beside it. Results are gitignored: they describe one machine, so they are
+recorded per machine rather than shared.
+
+Two profiles. `quick` stays within seconds and is meant to be re-run constantly —
+by a person iterating, or by an agent checking whether a change helped. `full`
+sweeps both channel counts, several mask sets, four sizes and both payload
+extremes, and is meant for a release.
+
+Every case is **correctness-checked against the CPU codec before its timings are
+kept**, so a row in the report means that backend produced the right bytes. A case
+that fails is reported and excluded, and the run exits non-zero.
+
+### What is measured
+
+- **Time** — median, p95, min and standard deviation over the timed samples, plus
+  the **cold** first call recorded separately, since that one also pays shader
+  compilation and pipeline creation.
+- **Memory** — peak heap and RSS growth, sampled on an interval during the
+  operation rather than read before and after (a transient that is collected
+  before the call returns is invisible to a before/after delta, and transients are
+  exactly what this is for). Reported as an **amplification ratio**: host bytes per
+  carrier byte, which is what exposes redundant copying.
+- **Workload descriptors** — carrier bytes, payload bytes, slots per pixel. These
+  are deterministic given the inputs rather than measurements, and serve both as
+  the denominator for throughput and as invariants: if they change for a given case
+  id, the workload changed and not just its speed.
+
+CPU and GPU samples are **interleaved** rather than run in separate batches, so
+thermal drift lands on both equally instead of on whichever ran second.
+
+### Fixed cost, marginal cost, and the crossover
+
+The report fits `time = fixed + perByte x carrierBytes` across each size sweep by
+least squares. The intercept is the overhead a call pays regardless of size, the
+slope is the marginal cost, and where the two backends' fits intersect is the
+**crossover** — the value `DEFAULT_MIN_GPU_BYTES` should be set from.
+
+Deriving it this way needs no instrumentation inside the library, which matters
+because that dispatch code is due to be rewritten (#18). A crossover of `null`
+means the GPU never wins: its marginal cost is no better than the CPU's, so the
+fixed overhead is never repaid.
+
+### Comparing against a baseline
+
+```bash
+pnpm benchmark:compare -- benchmark/results/baseline.json benchmark/results/quick.json
+```
+
+Reports, per case and metric, whether it **improved**, **regressed**, or is
+**unchanged**, and exits non-zero if anything regressed — so it drops straight into
+a check. This is the mode meant for an automated caller: without it, a run is a
+wall of numbers nobody can act on.
+
+The threshold is noise-aware. A change must clear both a 5% floor and twice the
+measured relative spread of that particular case, so a jittery case has to move
+further than a stable one before anything is claimed about it. Two consecutive runs
+of unchanged code report no change.
+
+Comparison is **refused** (exit 2) when the adapter, platform, or the typegpu and
+webgpu versions differ between the two files. A number measured on other hardware
+is a different experiment, not a regression, and a comparison that looked
+authoritative there would be worse than none.
+
+### Known limits
+
+- Node's memory figures are coarse: interval sampling only sees what it happens to
+  catch. Run through `pnpm benchmark`, which passes `--expose-gc`; without it the
+  baseline drifts and the numbers get noisier.
+- **VRAM is not observable.** WebGPU exposes no API for it, so device-side usage can
+  only be computed from the buffers a call allocates, never measured.
+- Timing is wall-clock around the public API. That is the right measure for the
+  crossover, since end-to-end cost is what a caller pays, but it cannot say _where_
+  inside a GPU call the time went. Timestamp queries would answer that and are a
+  reasonable later addition.
 
 ## Acquiring the device
 

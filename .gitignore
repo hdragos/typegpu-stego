@@ -9,3 +9,6 @@ coverage
 
 # IntelliJ
 .idea/
+
+# Benchmark output (results are recorded per machine, not shared)
+benchmark/results/
