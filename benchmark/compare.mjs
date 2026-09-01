@@ -61,9 +61,11 @@ function compareCase(baselineCase, currentCase) {
     // noisier — the comparison is only as trustworthy as its shakier half.
     const relativeNoise = Math.max(before.stdDev / before.median, after.stdDev / after.median);
     metrics[`${backend}.median`] = judge(before.median, after.median, relativeNoise);
+    const allocated = (result) =>
+      Math.max(1, result.memory[backend].arrayBufferBytes + result.memory[backend].heapBytes);
     metrics[`${backend}.memory`] = judge(
-      Math.max(1, baselineCase.memory[backend].peakHeapDeltaBytes),
-      Math.max(1, currentCase.memory[backend].peakHeapDeltaBytes),
+      allocated(baselineCase),
+      allocated(currentCase),
       relativeNoise,
     );
   }

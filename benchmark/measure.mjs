@@ -2,9 +2,6 @@
 // sampling, and the linear fit that separates fixed per-call overhead from
 // marginal per-byte cost. Kept in one place so every case is measured identically.
 
-/** Sample the resident/heap footprint this often while an operation runs. */
-const MEMORY_SAMPLE_INTERVAL_MS = 1;
-
 /**
  * Median, p95, min and standard deviation of a sample set, in the input's units.
  *
@@ -66,36 +63,40 @@ export async function timeInterleaved(operations, { warmup = 2, samples = 7 } = 
 }
 
 /**
- * Peak heap and RSS growth while `operation` runs.
+ * Bytes allocated while `operation` runs.
  *
- * Sampled on an interval rather than read before and after: a transient
- * allocation that is collected before the operation returns is invisible to a
- * before/after delta, and transients are exactly what this is meant to catch.
- * Still approximate — the sampler only sees what it happens to catch, and the
- * numbers are far more stable when Node is run with `--expose-gc`.
+ * Measured as the growth in `arrayBuffers`, which is where this library's memory
+ * actually lives: `Uint8ClampedArray`, `Uint32Array` and friends keep their backing
+ * stores outside the JS heap, so `heapUsed` barely moves however many buffers a
+ * call copies. A 64 MiB churn of typed arrays shows up as 0.01 MiB of `heapUsed`
+ * and 64 MiB of `arrayBuffers`.
+ *
+ * A plain before/after delta is enough, and is deliberately preferred to sampling
+ * on a timer. Backing stores are not reclaimed until garbage collection, so an
+ * intermediate buffer that was allocated and dropped is still counted when the call
+ * returns — including inside a *synchronous* operation, where no timer could ever
+ * have fired. That blind spot is why the CPU codec, whose inner loop never yields,
+ * was previously unmeasurable.
+ *
+ * `heapUsed` is kept alongside it because boxed `number[]` intermediates do live on
+ * the JS heap, and those are worth seeing separately.
+ *
+ * The one case this misses is a collection running mid-operation, which would
+ * undercount; `collectionRan` reports when that is known to have happened.
  */
-export async function measurePeakMemory(operation) {
+export async function measureAllocation(operation) {
   globalThis.gc?.();
-  const baseline = process.memoryUsage();
-  let peakHeap = baseline.heapUsed;
-  let peakResident = baseline.rss;
-
-  const sampler = setInterval(() => {
-    const current = process.memoryUsage();
-    peakHeap = Math.max(peakHeap, current.heapUsed);
-    peakResident = Math.max(peakResident, current.rss);
-  }, MEMORY_SAMPLE_INTERVAL_MS);
-
-  try {
-    await operation();
-  } finally {
-    clearInterval(sampler);
-  }
-
+  const before = process.memoryUsage();
+  await operation();
   const after = process.memoryUsage();
+
+  const arrayBufferBytes = after.arrayBuffers - before.arrayBuffers;
   return {
-    peakHeapDeltaBytes: Math.max(0, Math.max(peakHeap, after.heapUsed) - baseline.heapUsed),
-    peakResidentDeltaBytes: Math.max(0, Math.max(peakResident, after.rss) - baseline.rss),
+    // Typed-array backing stores: the bulk of what this library allocates.
+    arrayBufferBytes: Math.max(0, arrayBufferBytes),
+    // Boxed JS objects, e.g. a `number[]` materialised from a readback.
+    heapBytes: Math.max(0, after.heapUsed - before.heapUsed),
+    collectionRan: arrayBufferBytes < 0,
     forcedGcAvailable: typeof globalThis.gc === 'function',
   };
 }
@@ -122,10 +123,23 @@ export function fitCost(points) {
 
   const perByteMs = (count * sumXY - sumX * sumY) / (count * sumXX - sumX * sumX);
   const fixedMs = (sumY - perByteMs * sumX) / count;
+
+  // Coefficient of determination. Reported so a crossover derived from a poor fit
+  // can be distrusted rather than quoted: a straight line through scattered points
+  // still produces a confident-looking intercept.
+  const meanY = sumY / count;
+  const residual = points.reduce(
+    (total, point) => total + (point.milliseconds - (fixedMs + perByteMs * point.bytes)) ** 2,
+    0,
+  );
+  const spread = points.reduce((total, point) => total + (point.milliseconds - meanY) ** 2, 0);
+
   return {
     fixedMs,
     perByteMs,
     throughputMBps: perByteMs > 0 ? 1000 / (perByteMs * 1024 * 1024) : null,
+    rSquared: spread > 0 ? 1 - residual / spread : null,
+    points: count,
   };
 }
 

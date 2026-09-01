@@ -10,13 +10,17 @@ const PAYLOAD_FRACTIONS = { tiny: 0, full: 1 };
  * Two profiles. `quick` is for repeated runs — an agent checking whether a change
  * helped — and stays within a few seconds. `full` sweeps the whole matrix for a
  * release and takes minutes.
+ *
+ * Sizes step by roughly root-2 rather than doubling. The cost fit needs several
+ * points to mean anything, and three would let a single noisy measurement swing the
+ * derived crossover; the intermediate sides add points where they are cheap.
  */
 export const PROFILES = {
   quick: {
     operations: ['encode', 'decode'],
     channelCounts: [4],
     channelMaskSets: [[1, 1, 1]],
-    sides: [128, 256, 512],
+    sides: [128, 181, 256, 362, 512],
     payloads: ['full'],
   },
   full: {
@@ -26,7 +30,7 @@ export const PROFILES = {
       [1, 1, 1],
       [255, 255, 255],
     ],
-    sides: [128, 256, 512, 1024],
+    sides: [128, 181, 256, 362, 512, 724, 1024],
     payloads: ['tiny', 'full'],
   },
 };

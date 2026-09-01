@@ -79,11 +79,14 @@ that fails is reported and excluded, and the run exits non-zero.
 - **Time** — median, p95, min and standard deviation over the timed samples, plus
   the **cold** first call recorded separately, since that one also pays shader
   compilation and pipeline creation.
-- **Memory** — peak heap and RSS growth, sampled on an interval during the
-  operation rather than read before and after (a transient that is collected
-  before the call returns is invisible to a before/after delta, and transients are
-  exactly what this is for). Reported as an **amplification ratio**: host bytes per
-  carrier byte, which is what exposes redundant copying.
+- **Memory** — bytes allocated during the call, reported as an **amplification
+  ratio**: bytes per byte of carrier, which is what exposes redundant copying.
+  Measured as the growth in `arrayBuffers`, because that is where this library's
+  memory lives: typed arrays keep their backing stores outside the JS heap, so
+  `heapUsed` barely moves however many buffers a call copies — a 64 MiB churn of
+  typed arrays registers as 0.01 MiB of `heapUsed` and 64 MiB of `arrayBuffers`.
+  Boxed `number[]` intermediates are counted separately, since those _do_ live on
+  the JS heap.
 - **Workload descriptors** — carrier bytes, payload bytes, slots per pixel. These
   are deterministic given the inputs rather than measurements, and serve both as
   the denominator for throughput and as invariants: if they change for a given case
@@ -95,7 +98,10 @@ thermal drift lands on both equally instead of on whichever ran second.
 ### Fixed cost, marginal cost, and the crossover
 
 The report fits `time = fixed + perByte x carrierBytes` across each size sweep by
-least squares. The intercept is the overhead a call pays regardless of size, the
+least squares, over five sizes in `quick` and seven in `full` — enough that one
+noisy measurement cannot swing the result. Each group carries the weaker of its two
+fits as `rSquared`; below 0.9 the points are scattered enough that the derived
+crossover should not be quoted as a number. The intercept is the overhead a call pays regardless of size, the
 slope is the marginal cost, and where the two backends' fits intersect is the
 **crossover** — the value `DEFAULT_MIN_GPU_BYTES` should be set from.
 
@@ -127,9 +133,11 @@ authoritative there would be worse than none.
 
 ### Known limits
 
-- Node's memory figures are coarse: interval sampling only sees what it happens to
-  catch. Run through `pnpm benchmark`, which passes `--expose-gc`; without it the
-  baseline drifts and the numbers get noisier.
+- A garbage collection running mid-call undercounts that measurement, because
+  backing stores are only reclaimed by collection. It is detected and reported per
+  case as `collectionRan`, so an undercounted row can be spotted rather than
+  silently believed — expect the occasional one. Run through `pnpm benchmark`,
+  which passes `--expose-gc` so each measurement starts from a stable baseline.
 - **VRAM is not observable.** WebGPU exposes no API for it, so device-side usage can
   only be computed from the buffers a call allocates, never measured.
 - Timing is wall-clock around the public API. That is the right measure for the

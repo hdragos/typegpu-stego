@@ -13,7 +13,7 @@ import { dirname } from 'node:path';
 import { createLsbCodec, LsbCodec } from '../dist/index.js';
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 import { buildCases, makeCarrierImage, makePayload } from './cases.mjs';
-import { timeInterleaved, measurePeakMemory, fitCost, crossoverBytes } from './measure.mjs';
+import { timeInterleaved, measureAllocation, fitCost, crossoverBytes } from './measure.mjs';
 import { renderMarkdown } from './report.mjs';
 
 /** Bumped whenever the result shape changes, so a comparison can refuse stale files. */
@@ -154,8 +154,8 @@ async function main() {
 
     const timings = await timeInterleaved(prepared.operations);
     const memory = {
-      cpu: await measurePeakMemory(prepared.operations.cpu),
-      gpu: await measurePeakMemory(prepared.operations.gpu),
+      cpu: await measureAllocation(prepared.operations.cpu),
+      gpu: await measureAllocation(prepared.operations.gpu),
     };
 
     const speedup = timings.cpu.median / timings.gpu.median;
@@ -170,12 +170,12 @@ async function main() {
       backendChosen: prepared.backendChosen,
       timings,
       memory,
-      // Host bytes touched per carrier byte. The metric that exposes redundant
-      // copying: a backend that streams its input sits near zero, one that
-      // materialises several intermediates climbs with every extra pass.
+      // Bytes allocated per byte of carrier. The metric that exposes redundant
+      // copying: a backend that works in place sits near zero, one that
+      // materialises intermediates climbs with every extra pass.
       memoryAmplification: {
-        cpu: memory.cpu.peakHeapDeltaBytes / testCase.carrierBytes,
-        gpu: memory.gpu.peakHeapDeltaBytes / testCase.carrierBytes,
+        cpu: (memory.cpu.arrayBufferBytes + memory.cpu.heapBytes) / testCase.carrierBytes,
+        gpu: (memory.gpu.arrayBufferBytes + memory.gpu.heapBytes) / testCase.carrierBytes,
       },
       speedup,
     });

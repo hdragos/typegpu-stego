@@ -61,8 +61,8 @@ function renderGroups(groups) {
     'crossover is where the GPU fit overtakes the CPU fit — the value',
     '`DEFAULT_MIN_GPU_BYTES` should be set from.',
     '',
-    '| Group | CPU fixed | CPU throughput | GPU fixed | GPU throughput | Crossover |',
-    '| --- | ---: | ---: | ---: | ---: | ---: |',
+    '| Group | CPU fixed | CPU throughput | GPU fixed | GPU throughput | Crossover | Fit |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
   for (const group of groups) {
     const throughput = (fit) =>
@@ -70,14 +70,24 @@ function renderGroups(groups) {
     const fixed = (fit) => (fit ? formatMs(fit.fixedMs) : 'n/a');
     const crossover =
       group.crossoverBytes === null ? '**never**' : formatBytes(group.crossoverBytes);
+    const worstFit = [group.cpuFit, group.gpuFit]
+      .filter((fit) => fit?.rSquared !== null && fit?.rSquared !== undefined)
+      .reduce((worst, fit) => Math.min(worst, fit.rSquared), 1);
+    const quality = Number.isFinite(worstFit)
+      ? `r²=${worstFit.toFixed(3)}${worstFit < 0.9 ? ' ⚠' : ''}`
+      : 'n/a';
     lines.push(
       `| \`${group.group}\` | ${fixed(group.cpuFit)} | ${throughput(group.cpuFit)} ` +
-        `| ${fixed(group.gpuFit)} | ${throughput(group.gpuFit)} | ${crossover} |`,
+        `| ${fixed(group.gpuFit)} | ${throughput(group.gpuFit)} | ${crossover} | ${quality} |`,
     );
   }
   lines.push('');
   lines.push('A crossover of **never** means the GPU fit has no marginal advantage over');
   lines.push('the CPU at any size — the fixed overhead is never repaid.');
+  lines.push('');
+  lines.push('`r²` is the weaker of the two fits. Below 0.9 (flagged) the points are');
+  lines.push('scattered enough that the derived crossover should not be quoted as a');
+  lines.push('number — re-run, or widen the size sweep.');
   lines.push('');
   return lines.join('\n');
 }
