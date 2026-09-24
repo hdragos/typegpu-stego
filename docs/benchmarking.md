@@ -72,21 +72,25 @@ extremes, and is meant for a release.
 
 Every case is **correctness-checked against the CPU codec before its timings are
 kept**, so a row in the report means that backend produced the right bytes. A case
-that fails is reported and excluded, and the run exits non-zero.
+also fails if the GPU codec fell back to the CPU, because a fallback would pass the
+byte check by producing the CPU's own output. Failed cases are listed in the result
+file and the report, left out of the timings, and the run exits non-zero.
 
 ### What is measured
 
-- **Time** — median, p95, min and standard deviation over the timed samples, plus
-  the **cold** first call recorded separately, since that one also pays shader
-  compilation and pipeline creation.
+- **Time** — median, p95, min and standard deviation over the timed samples. The
+  GPU's **cold start** is recorded once per operation, not per case: only the first
+  GPU call of each operation in a run pays shader compilation and pipeline
+  creation, and every later call reuses them, even from a new codec.
 - **Memory** — bytes allocated during the call, reported as an **amplification
-  ratio**: bytes per byte of carrier, which is what exposes redundant copying.
-  Measured as the growth in `arrayBuffers`, because that is where this library's
-  memory lives: typed arrays keep their backing stores outside the JS heap, so
-  `heapUsed` barely moves however many buffers a call copies — a 64 MiB churn of
-  typed arrays registers as 0.01 MiB of `heapUsed` and 64 MiB of `arrayBuffers`.
-  Boxed `number[]` intermediates are counted separately, since those _do_ live on
-  the JS heap.
+  ratio**: bytes per byte of carrier, roughly how many copies of the image a call
+  makes. Most of it shows up in `arrayBuffers`, because typed arrays keep their data
+  outside the JS heap — a 64 MiB churn of typed arrays registers as 0.01 MiB of
+  `heapUsed` and 64 MiB of `arrayBuffers`. Heap growth is added on top for boxed
+  `number[]` intermediates. Each figure is the median of five measurements, each
+  taken after collecting garbage until memory stops moving: `gc()` returns before
+  typed-array memory is actually released, so an unsettled start undercounts the
+  call.
 - **Workload descriptors** — carrier bytes, payload bytes, slots per pixel. These
   are deterministic given the inputs rather than measurements, and serve both as
   the denominator for throughput and as invariants: if they change for a given case
@@ -117,27 +121,39 @@ pnpm benchmark:compare -- benchmark/results/baseline.json benchmark/results/quic
 ```
 
 Reports, per case and metric, whether it **improved**, **regressed**, or is
-**unchanged**, and exits non-zero if anything regressed — so it drops straight into
-a check. This is the mode meant for an automated caller: without it, a run is a
-wall of numbers nobody can act on.
+**unchanged**. This is the mode meant for an automated caller, so the exit code is
+the verdict:
+
+| exit | meaning                                                                |
+| ---- | ---------------------------------------------------------------------- |
+| 0    | nothing regressed                                                      |
+| 1    | at least one metric regressed                                          |
+| 2    | the files can't be compared: different schema or environment, bad data |
+| 3    | the current run is incomplete: cases failed or are missing from it     |
+
+An incomplete run outranks a regression: the cases it lost can't be vouched for.
 
 The threshold is noise-aware. A change must clear both a 5% floor and twice the
-measured relative spread of that particular case, so a jittery case has to move
-further than a stable one before anything is claimed about it. Two consecutive runs
-of unchanged code report no change.
+relative spread of that metric in that case — time against the spread of its timed
+samples, memory against the spread of its allocation samples — so a jittery case has
+to move further than a stable one before anything is claimed about it.
 
 Comparison is **refused** (exit 2) when the adapter, platform, or the typegpu and
 webgpu versions differ between the two files. A number measured on other hardware
 is a different experiment, not a regression, and a comparison that looked
-authoritative there would be worse than none.
+authoritative there would be worse than none. A missing or malformed number is
+refused the same way, rather than read as a regression.
 
 ### Known limits
 
-- A garbage collection running mid-call undercounts that measurement, because
-  backing stores are only reclaimed by collection. It is detected and reported per
-  case as `collectionRan`, so an undercounted row can be spotted rather than
-  silently believed — expect the occasional one. Run through `pnpm benchmark`,
-  which passes `--expose-gc` so each measurement starts from a stable baseline.
+- Large calls usually trigger a garbage collection partway through, which frees
+  some of the call's own heap intermediates, so the heap part of the memory figure
+  is net growth rather than a strict total. It happens the same way on every run,
+  so the figure still compares cleanly between runs. The memory measurement needs
+  `--expose-gc`; `pnpm benchmark` passes it, and the run refuses to start without
+  it.
+- Time thresholds come from the spread _within_ one run. Noise _between_ runs is
+  not captured yet, so an occasional false "regressed" on time is possible.
 - **VRAM is not observable.** WebGPU exposes no API for it, so device-side usage can
   only be computed from the buffers a call allocates, never measured.
 - Timing is wall-clock around the public API. That is the right measure for the

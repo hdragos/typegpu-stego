@@ -3,8 +3,17 @@
 
 import { createPixelBuffer } from '../dist/index.js';
 
+/** What a case times: hiding a payload in a carrier, or reading it back out. */
+export const Operation = Object.freeze({ ENCODE: 'encode', DECODE: 'decode' });
+
+/** Named sets of cases, picked with `--profile`. */
+export const Profile = Object.freeze({ QUICK: 'quick', FULL: 'full' });
+
+/** How much payload a case embeds. */
+const PayloadSize = Object.freeze({ TINY: 'tiny', FULL: 'full' });
+
 /** Payload sizes, as a fraction of what the carrier can hold. */
-const PAYLOAD_FRACTIONS = { tiny: 0, full: 1 };
+const PAYLOAD_FRACTIONS = { [PayloadSize.TINY]: 0, [PayloadSize.FULL]: 1 };
 
 /**
  * Two profiles. `quick` is for repeated runs — an agent checking whether a change
@@ -16,22 +25,22 @@ const PAYLOAD_FRACTIONS = { tiny: 0, full: 1 };
  * derived crossover; the intermediate sides add points where they are cheap.
  */
 export const PROFILES = {
-  quick: {
-    operations: ['encode', 'decode'],
+  [Profile.QUICK]: {
+    operations: [Operation.ENCODE, Operation.DECODE],
     channelCounts: [4],
     channelMaskSets: [[1, 1, 1]],
     sides: [128, 181, 256, 362, 512],
-    payloads: ['full'],
+    payloads: [PayloadSize.FULL],
   },
-  full: {
-    operations: ['encode', 'decode'],
+  [Profile.FULL]: {
+    operations: [Operation.ENCODE, Operation.DECODE],
     channelCounts: [3, 4],
     channelMaskSets: [
       [1, 1, 1],
       [255, 255, 255],
     ],
     sides: [128, 181, 256, 362, 512, 724, 1024],
-    payloads: ['tiny', 'full'],
+    payloads: [PayloadSize.TINY, PayloadSize.FULL],
   },
 };
 

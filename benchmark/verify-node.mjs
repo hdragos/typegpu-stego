@@ -4,7 +4,7 @@
 // directly would skip the unplugin-typegpu transform and the kernels would fail).
 
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
-import { createLsbCodec, LsbCodec, createPixelBuffer } from '../dist/index.js';
+import { createLsbCodec, LsbCodec, createPixelBuffer, Backend } from '../dist/index.js';
 
 const makeImage = (width, height, channels) => {
   const data = new Uint8ClampedArray(width * height * channels);
@@ -29,12 +29,15 @@ for (const [name, width, height, channels] of CASES) {
   const image = makeImage(width, height, channels);
   const gpu = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
   const cpu = new LsbCodec();
+  const backend = gpu.backendFor(image);
   const encoded = await gpu.encode(image, payload);
   const matchesCpu = equal(encoded.data, (await cpu.encode(image, payload)).data);
   const roundTrips = equal(await gpu.decode(encoded), payload);
-  const ok = matchesCpu && roundTrips;
+  // A fallback would pass both byte checks trivially, since the "GPU" output would be
+  // the CPU's own. So a case only counts if it really ran on the GPU.
+  const ok = backend === Backend.GPU && matchesCpu && roundTrips;
   console.log(
-    `  ${ok ? 'PASS' : 'FAIL'}  ${name}  (backend=${gpu.backendFor(image)}, encode==CPU=${matchesCpu}, round-trip=${roundTrips})`,
+    `  ${ok ? 'PASS' : 'FAIL'}  ${name}  (backend=${backend}, encode==CPU=${matchesCpu}, round-trip=${roundTrips})`,
   );
   if (ok) {
     passed++;

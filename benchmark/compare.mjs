@@ -1,10 +1,29 @@
-// Compares a benchmark run against a baseline and reports, per case, whether it
-// improved, regressed, or is indistinguishable from noise. Exits non-zero on a
-// regression so it can gate a change automatically.
+// Compares a benchmark run against a baseline and reports, per case, whether each
+// metric improved, regressed, or stayed within measurement noise. The exit code is
+// the verdict, so a caller can gate a change on it:
+//
+//   0  nothing regressed
+//   1  something regressed
+//   2  the files can't be compared: different schema or environment, or bad data
+//   3  the current run is incomplete: cases failed the correctness check or are
+//      missing
 //
 //   pnpm benchmark:compare -- benchmark/results/baseline.json benchmark/results/quick.json
 
 import { readFileSync } from 'node:fs';
+
+/** Process exit codes; see the table above. */
+const ExitCode = Object.freeze({ OK: 0, REGRESSED: 1, CANNOT_COMPARE: 2, INCOMPLETE: 3 });
+
+/** What a comparison concludes about one metric. */
+const Verdict = Object.freeze({
+  IMPROVED: 'improved',
+  REGRESSED: 'regressed',
+  UNCHANGED: 'unchanged',
+});
+
+/** What is compared for each backend. */
+const Metric = Object.freeze({ TIME: 'time', MEMORY: 'memory' });
 
 /**
  * A change smaller than this is never called a regression, however tight the
@@ -19,6 +38,8 @@ const MINIMUM_MEANINGFUL_CHANGE = 0.05;
  * move further than a stable one before anything is claimed about it.
  */
 const NOISE_MULTIPLIER = 2;
+
+const VERDICT_WIDTH = Math.max(...Object.values(Verdict).map((verdict) => verdict.length));
 
 const readReport = (path) => JSON.parse(readFileSync(path, 'utf8'));
 
@@ -35,41 +56,130 @@ function environmentMismatches(baseline, current) {
     .map(([name, read]) => `${name}: ${read(baseline)} -> ${read(current)}`);
 }
 
+/** A summary with a positive, finite median and a finite spread. */
+const isUsable = (summary) =>
+  Number.isFinite(summary?.median) && summary.median > 0 && Number.isFinite(summary?.stdDev);
+
 /**
- * Verdict for one metric. `relativeChange` is negative when the new run is faster
- * or lighter, because every metric here is one where lower is better.
+ * Verdict for one metric, from the baseline's and the current run's summaries.
+ * `relativeChange` is negative when the current run is faster or lighter, because
+ * lower is better for every metric here.
  */
-function judge(before, after, relativeNoise) {
-  const relativeChange = (after - before) / before;
+function judge(before, after) {
+  const relativeChange = (after.median - before.median) / before.median;
+  // Spread relative to the measurement itself, taken from whichever run is noisier:
+  // the comparison is only as trustworthy as its shakier half.
+  const relativeNoise = Math.max(before.stdDev / before.median, after.stdDev / after.median);
   const threshold = Math.max(MINIMUM_MEANINGFUL_CHANGE, NOISE_MULTIPLIER * relativeNoise);
   if (Math.abs(relativeChange) <= threshold) {
-    return { verdict: 'unchanged', relativeChange, threshold };
+    return { verdict: Verdict.UNCHANGED, relativeChange };
   }
   return {
-    verdict: relativeChange < 0 ? 'improved' : 'regressed',
+    verdict: relativeChange < 0 ? Verdict.IMPROVED : Verdict.REGRESSED,
     relativeChange,
-    threshold,
   };
 }
 
+/**
+ * Judge every metric of one case. Each is measured against its own noise: time
+ * against the spread of its timed samples, memory against the spread of its
+ * allocation samples.
+ */
 function compareCase(baselineCase, currentCase) {
-  const metrics = {};
-  for (const backend of ['cpu', 'gpu']) {
-    const before = baselineCase.timings[backend];
-    const after = currentCase.timings[backend];
-    // Spread relative to the measurement itself, taken from whichever run is
-    // noisier — the comparison is only as trustworthy as its shakier half.
-    const relativeNoise = Math.max(before.stdDev / before.median, after.stdDev / after.median);
-    metrics[`${backend}.median`] = judge(before.median, after.median, relativeNoise);
-    const allocated = (result) =>
-      Math.max(1, result.memory[backend].arrayBufferBytes + result.memory[backend].heapBytes);
-    metrics[`${backend}.memory`] = judge(
-      allocated(baselineCase),
-      allocated(currentCase),
-      relativeNoise,
+  const judgements = [];
+  for (const backend of Object.keys(baselineCase.timings)) {
+    const summaries = {
+      [Metric.TIME]: [baselineCase.timings[backend], currentCase.timings[backend]],
+      [Metric.MEMORY]: [
+        baselineCase.memory[backend]?.totalBytes,
+        currentCase.memory[backend]?.totalBytes,
+      ],
+    };
+    for (const [metric, [before, after]] of Object.entries(summaries)) {
+      // A missing or malformed number would otherwise fall through to "regressed".
+      if (!isUsable(before) || !isUsable(after)) {
+        throw new Error(`${currentCase.id} has no usable ${backend} ${metric} measurement`);
+      }
+      judgements.push({ metric: `${backend} ${metric}`, ...judge(before, after) });
+    }
+  }
+  return judgements;
+}
+
+function compareFiles(baselinePath, currentPath) {
+  const baseline = readReport(baselinePath);
+  const current = readReport(currentPath);
+
+  if (baseline.schemaVersion !== current.schemaVersion) {
+    throw new Error(
+      `schema ${baseline.schemaVersion} vs ${current.schemaVersion}; regenerate the baseline`,
     );
   }
-  return metrics;
+  const mismatches = environmentMismatches(baseline, current);
+  if (mismatches.length > 0) {
+    // A number measured on other hardware is a different experiment, not a change.
+    throw new Error(`the environments differ:\n  ${mismatches.join('\n  ')}`);
+  }
+
+  const baselineIds = new Set(baseline.results.map((result) => result.id));
+  const currentById = new Map(current.results.map((result) => [result.id, result]));
+  const failedIds = new Set(current.failures.map((failure) => failure.id));
+
+  const changes = [];
+  let compared = 0;
+  for (const baselineCase of baseline.results) {
+    const currentCase = currentById.get(baselineCase.id);
+    if (!currentCase) {
+      continue;
+    }
+    compared++;
+    for (const judgement of compareCase(baselineCase, currentCase)) {
+      if (judgement.verdict !== Verdict.UNCHANGED) {
+        changes.push({ id: baselineCase.id, ...judgement });
+      }
+    }
+  }
+
+  const newIds = [...currentById.keys()].filter((id) => !baselineIds.has(id));
+  // A failed case is also absent from the results; report it once, as a failure.
+  const missingIds = [...baselineIds].filter((id) => !currentById.has(id) && !failedIds.has(id));
+
+  console.log(`baseline: ${baselinePath}`);
+  console.log(`current:  ${currentPath}`);
+  console.log(
+    `cases:    ${compared} compared, ${newIds.length} new, ` +
+      `${missingIds.length} missing, ${current.failures.length} failed\n`,
+  );
+
+  if (changes.length === 0) {
+    console.log('  No change beyond measurement noise.');
+  }
+  for (const change of changes) {
+    const sign = change.relativeChange > 0 ? '+' : '';
+    const percent = `${sign}${(change.relativeChange * 100).toFixed(1)}%`;
+    console.log(
+      `  ${change.verdict.padEnd(VERDICT_WIDTH)} ${change.id} ${change.metric} ${percent}`,
+    );
+  }
+  for (const failure of current.failures) {
+    console.log(`  ${'failed'.padEnd(VERDICT_WIDTH)} ${failure.id} — ${failure.reason}`);
+  }
+  for (const id of missingIds) {
+    console.log(`  ${'missing'.padEnd(VERDICT_WIDTH)} ${id}`);
+  }
+  for (const id of newIds) {
+    console.log(`  ${'new'.padEnd(VERDICT_WIDTH)} ${id} (no baseline yet)`);
+  }
+
+  const count = (verdict) => changes.filter((change) => change.verdict === verdict).length;
+  const regressions = count(Verdict.REGRESSED);
+  console.log(`\n${count(Verdict.IMPROVED)} improved, ${regressions} regressed`);
+
+  // An incomplete run can't vouch for the cases it lost, so it outranks a regression.
+  if (current.failures.length > 0 || missingIds.length > 0) {
+    return ExitCode.INCOMPLETE;
+  }
+  return regressions > 0 ? ExitCode.REGRESSED : ExitCode.OK;
 }
 
 function main() {
@@ -77,82 +187,17 @@ function main() {
   const [baselinePath, currentPath] = process.argv.slice(2).filter((arg) => arg !== '--');
   if (!baselinePath || !currentPath) {
     console.error('usage: compare.mjs <baseline.json> <current.json>');
-    process.exitCode = 2;
+    process.exitCode = ExitCode.CANNOT_COMPARE;
     return;
   }
-
-  const baseline = readReport(baselinePath);
-  const current = readReport(currentPath);
-
-  if (baseline.schemaVersion !== current.schemaVersion) {
-    console.error(
-      `Schema mismatch (${baseline.schemaVersion} vs ${current.schemaVersion}); regenerate the baseline.`,
-    );
-    process.exitCode = 2;
-    return;
+  try {
+    process.exitCode = compareFiles(baselinePath, currentPath);
+  } catch (error) {
+    // Unreadable files, a schema or environment mismatch, or a malformed number: in
+    // each case no verdict can be trusted, which is not the same as "regressed".
+    console.error(`Cannot compare: ${error.message}`);
+    process.exitCode = ExitCode.CANNOT_COMPARE;
   }
-
-  const mismatches = environmentMismatches(baseline, current);
-  if (mismatches.length > 0) {
-    // Refuse rather than produce a comparison that looks authoritative and is not:
-    // a number measured on other hardware is a different experiment, not a change.
-    console.error('Refusing to compare — the environments differ:');
-    for (const mismatch of mismatches) console.error(`  ${mismatch}`);
-    process.exitCode = 2;
-    return;
-  }
-
-  const baselineById = new Map(baseline.results.map((result) => [result.id, result]));
-  const rows = [];
-  let regressions = 0;
-  let improvements = 0;
-
-  for (const currentCase of current.results) {
-    const baselineCase = baselineById.get(currentCase.id);
-    if (!baselineCase) {
-      rows.push({ id: currentCase.id, note: 'new case, no baseline' });
-      continue;
-    }
-    const metrics = compareCase(baselineCase, currentCase);
-    for (const [metric, judgement] of Object.entries(metrics)) {
-      if (judgement.verdict === 'regressed') regressions++;
-      if (judgement.verdict === 'improved') improvements++;
-      if (judgement.verdict !== 'unchanged') {
-        rows.push({
-          id: currentCase.id,
-          metric,
-          verdict: judgement.verdict,
-          change: judgement.relativeChange,
-        });
-      }
-    }
-  }
-
-  const missing = baseline.results.filter(
-    (result) => !current.results.some((candidate) => candidate.id === result.id),
-  );
-
-  console.log(`baseline: ${baselinePath}`);
-  console.log(`current:  ${currentPath}`);
-  console.log(
-    `cases:    ${current.results.length} compared, ${missing.length} missing from this run\n`,
-  );
-
-  if (rows.length === 0) {
-    console.log('No change beyond measurement noise.');
-  } else {
-    for (const row of rows) {
-      if (row.note) {
-        console.log(`  ${row.verdict ?? 'new'.padEnd(9)} ${row.id} — ${row.note}`);
-        continue;
-      }
-      const percent = `${(row.change * 100).toFixed(1)}%`;
-      console.log(`  ${row.verdict.padEnd(9)} ${row.id} ${row.metric} ${percent}`);
-    }
-  }
-
-  console.log(`\n${improvements} improved, ${regressions} regressed`);
-  process.exitCode = regressions > 0 ? 1 : 0;
 }
 
 main();

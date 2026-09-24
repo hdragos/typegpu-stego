@@ -5,22 +5,35 @@
 //   pnpm benchmark -- --profile full --out benchmark/results/full.json
 //
 // Run through the package script rather than `node` directly: it builds first (the
-// kernels need their compiled metadata) and passes --expose-gc, without which the
-// memory figures are much noisier.
+// kernels need their compiled metadata) and passes --expose-gc, which the memory
+// measurement needs.
 
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { createLsbCodec, LsbCodec } from '../dist/index.js';
+import { createLsbCodec, LsbCodec, Backend } from '../dist/index.js';
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
-import { buildCases, makeCarrierImage, makePayload } from './cases.mjs';
-import { timeInterleaved, measureAllocation, fitCost, crossoverBytes } from './measure.mjs';
+import { buildCases, makeCarrierImage, makePayload, Operation, Profile } from './cases.mjs';
+import {
+  timeInterleaved,
+  timeOnce,
+  measureAllocation,
+  fitCost,
+  crossoverBytes,
+} from './measure.mjs';
 import { renderMarkdown } from './report.mjs';
 
 /** Bumped whenever the result shape changes, so a comparison can refuse stale files. */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
+
+/** Why a case was left out of the timings. Recorded in the result file. */
+const FailureReason = Object.freeze({
+  FELL_BACK_TO_CPU: 'the GPU codec fell back to the CPU',
+  GPU_MISMATCH: 'GPU output differs from the CPU reference',
+  CPU_MISMATCH: 'the CPU reference does not round-trip the payload',
+});
 
 function parseArguments(argv) {
-  const options = { profile: 'quick', out: null };
+  const options = { profile: Profile.QUICK, out: null };
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === '--profile') options.profile = argv[++index];
     else if (argv[index] === '--out') options.out = argv[++index];
@@ -60,10 +73,11 @@ const equalBytes = (left, right) =>
   left.length === right.length && left.every((value, index) => value === right[index]);
 
 /**
- * Prepare one case: the codecs, the fixtures, and the two operations to time.
+ * Prepare one case: the codecs, the fixtures, and the two calls to time.
  *
- * Also returns a correctness check. A fast wrong answer is worth nothing, so every
- * case verifies GPU output against the CPU reference before its timings are kept.
+ * The case is checked before anything is timed, because a fast wrong answer is worth
+ * nothing: the GPU output must match the CPU reference byte for byte. When it
+ * doesn't, `failure` says why and the case is left out of the timings.
  */
 async function prepareCase(testCase, device) {
   const options = { channelMasks: testCase.channelMasks };
@@ -75,32 +89,53 @@ async function prepareCase(testCase, device) {
   const payloadBytes = Math.max(1, Math.floor(capacity * testCase.payloadFraction));
   const payload = makePayload(Math.min(payloadBytes, capacity));
 
-  if (testCase.operation === 'encode') {
-    const cpuEncoded = await cpuCodec.encode(carrierImage, payload);
-    const gpuEncoded = await gpuCodec.encode(carrierImage, payload);
-    return {
-      payloadBytes: payload.length,
-      backendChosen: gpuCodec.backendFor(carrierImage),
-      correct: equalBytes(gpuEncoded.data, cpuEncoded.data),
-      operations: {
-        cpu: () => cpuCodec.encode(carrierImage, payload),
-        gpu: () => gpuCodec.encode(carrierImage, payload),
-      },
-    };
+  // A codec that fell back hands back the CPU's own bytes, so the byte check below
+  // could never catch it, and its timings would be reported as the GPU's.
+  if (gpuCodec.backendFor(carrierImage) !== Backend.GPU) {
+    return { failure: FailureReason.FELL_BACK_TO_CPU };
   }
 
-  const encoded = await cpuCodec.encode(carrierImage, payload);
-  const cpuDecoded = await cpuCodec.decode(encoded);
-  const gpuDecoded = await gpuCodec.decode(encoded);
-  return {
-    payloadBytes: payload.length,
-    backendChosen: gpuCodec.backendFor(encoded),
-    correct: equalBytes(gpuDecoded, cpuDecoded) && equalBytes(cpuDecoded, payload),
-    operations: {
-      cpu: () => cpuCodec.decode(encoded),
-      gpu: () => gpuCodec.decode(encoded),
-    },
-  };
+  switch (testCase.operation) {
+    case Operation.ENCODE: {
+      const expected = await cpuCodec.encode(carrierImage, payload);
+      const firstGpuCall = await timeOnce(() => gpuCodec.encode(carrierImage, payload));
+      let failure;
+      if (!equalBytes(firstGpuCall.result.data, expected.data)) {
+        failure = FailureReason.GPU_MISMATCH;
+      }
+      return {
+        payloadBytes: payload.length,
+        firstGpuCallMs: firstGpuCall.milliseconds,
+        failure,
+        calls: {
+          [Backend.CPU]: () => cpuCodec.encode(carrierImage, payload),
+          [Backend.GPU]: () => gpuCodec.encode(carrierImage, payload),
+        },
+      };
+    }
+    case Operation.DECODE: {
+      const encoded = await cpuCodec.encode(carrierImage, payload);
+      const expected = await cpuCodec.decode(encoded);
+      const firstGpuCall = await timeOnce(() => gpuCodec.decode(encoded));
+      let failure;
+      if (!equalBytes(expected, payload)) {
+        failure = FailureReason.CPU_MISMATCH;
+      } else if (!equalBytes(firstGpuCall.result, expected)) {
+        failure = FailureReason.GPU_MISMATCH;
+      }
+      return {
+        payloadBytes: payload.length,
+        firstGpuCallMs: firstGpuCall.milliseconds,
+        failure,
+        calls: {
+          [Backend.CPU]: () => cpuCodec.decode(encoded),
+          [Backend.GPU]: () => gpuCodec.decode(encoded),
+        },
+      };
+    }
+    default:
+      throw new Error(`Unknown operation "${testCase.operation}"`);
+  }
 }
 
 /**
@@ -121,8 +156,8 @@ function summariseGroups(results) {
         bytes: member.carrierBytes,
         milliseconds: member.timings[backend].median,
       }));
-    const cpuFit = fitCost(points('cpu'));
-    const gpuFit = fitCost(points('gpu'));
+    const cpuFit = fitCost(points(Backend.CPU));
+    const gpuFit = fitCost(points(Backend.GPU));
     return {
       group: key,
       cases: members.length,
@@ -134,6 +169,12 @@ function summariseGroups(results) {
 }
 
 async function main() {
+  // Memory is measured from a settled start, which needs a forced collection.
+  // Without --expose-gc the figures would be wrong, so refuse to write them.
+  if (typeof globalThis.gc !== 'function') {
+    throw new Error('Run through `pnpm benchmark`: measuring memory needs --expose-gc.');
+  }
+
   const options = parseArguments(process.argv.slice(2).filter((arg) => arg !== '--'));
   const cases = buildCases(options.profile);
   const { device, identity } = await getDawnDevice();
@@ -142,23 +183,32 @@ async function main() {
   console.log(`profile: ${options.profile} (${cases.length} cases)\n`);
 
   const results = [];
-  let failures = 0;
+  const failures = [];
+  const coldStartMs = {};
 
   for (const testCase of cases) {
     const prepared = await prepareCase(testCase, device);
-    if (!prepared.correct) {
-      failures++;
-      console.log(`  FAIL ${testCase.id} — GPU output does not match the CPU reference`);
+
+    // Only the first GPU call of each operation in the process pays shader
+    // compilation and pipeline creation; Dawn reuses both after that, even for a new
+    // codec. The first case of each operation makes that call while being checked.
+    if (prepared.firstGpuCallMs !== undefined) {
+      coldStartMs[testCase.operation] ??= prepared.firstGpuCallMs;
+    }
+
+    if (prepared.failure) {
+      failures.push({ id: testCase.id, reason: prepared.failure });
+      console.log(`  FAIL ${testCase.id} — ${prepared.failure}`);
       continue;
     }
 
-    const timings = await timeInterleaved(prepared.operations);
+    const timings = await timeInterleaved(prepared.calls);
     const memory = {
-      cpu: await measureAllocation(prepared.operations.cpu),
-      gpu: await measureAllocation(prepared.operations.gpu),
+      [Backend.CPU]: await measureAllocation(prepared.calls[Backend.CPU]),
+      [Backend.GPU]: await measureAllocation(prepared.calls[Backend.GPU]),
     };
 
-    const speedup = timings.cpu.median / timings.gpu.median;
+    const speedup = timings[Backend.CPU].median / timings[Backend.GPU].median;
     results.push({
       id: testCase.id,
       operation: testCase.operation,
@@ -167,22 +217,20 @@ async function main() {
       payloadLabel: testCase.payloadLabel,
       carrierBytes: testCase.carrierBytes,
       payloadBytes: prepared.payloadBytes,
-      backendChosen: prepared.backendChosen,
       timings,
       memory,
-      // Bytes allocated per byte of carrier. The metric that exposes redundant
-      // copying: a backend that works in place sits near zero, one that
-      // materialises intermediates climbs with every extra pass.
+      // Bytes allocated per byte of carrier, roughly how many copies of the image a
+      // call makes. Encode never mutates its input, so about 1.0 is its floor.
       memoryAmplification: {
-        cpu: (memory.cpu.arrayBufferBytes + memory.cpu.heapBytes) / testCase.carrierBytes,
-        gpu: (memory.gpu.arrayBufferBytes + memory.gpu.heapBytes) / testCase.carrierBytes,
+        [Backend.CPU]: memory[Backend.CPU].totalBytes.median / testCase.carrierBytes,
+        [Backend.GPU]: memory[Backend.GPU].totalBytes.median / testCase.carrierBytes,
       },
       speedup,
     });
 
     console.log(
-      `  ${testCase.id.padEnd(38)} cpu ${timings.cpu.median.toFixed(2)}ms  ` +
-        `gpu ${timings.gpu.median.toFixed(2)}ms  ${speedup.toFixed(2)}x`,
+      `  ${testCase.id.padEnd(38)} cpu ${timings[Backend.CPU].median.toFixed(2)}ms  ` +
+        `gpu ${timings[Backend.GPU].median.toFixed(2)}ms  ${speedup.toFixed(2)}x`,
     );
   }
 
@@ -191,6 +239,8 @@ async function main() {
     profile: options.profile,
     generatedAt: new Date().toISOString(),
     environment: describeEnvironment(identity),
+    coldStartMs,
+    failures,
     results,
     groups: summariseGroups(results),
   };
@@ -202,12 +252,12 @@ async function main() {
   writeFileSync(markdownPath, renderMarkdown(report));
   console.log(`\nwrote ${options.out} and ${markdownPath}`);
 
-  if (failures > 0) {
-    console.log(`${failures} case(s) failed the correctness check — timings not recorded`);
+  if (failures.length > 0) {
+    console.log(`${failures.length} case(s) failed the correctness check and were not timed`);
   }
 
   releaseDawnDevice();
-  process.exitCode = failures === 0 ? 0 : 1;
+  process.exitCode = failures.length === 0 ? 0 : 1;
 }
 
 await main();

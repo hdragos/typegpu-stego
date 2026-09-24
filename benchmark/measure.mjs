@@ -1,6 +1,14 @@
-// Measurement primitives shared by the benchmark: timing statistics, peak-memory
-// sampling, and the linear fit that separates fixed per-call overhead from
-// marginal per-byte cost. Kept in one place so every case is measured identically.
+// How the benchmark measures a call: timing statistics, bytes allocated, and the
+// straight-line cost fit that splits fixed per-call overhead from per-byte cost.
+// Kept in one place so every case is measured the same way.
+
+/** Settled allocation measurements taken per call; the median is reported. */
+const ALLOCATION_SAMPLES = 5;
+
+/** Most collect-and-wait rounds `settleMemory` tries before giving up. */
+const MAX_SETTLE_ROUNDS = 10;
+
+const nextTick = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
  * Median, p95, min and standard deviation of a sample set, in the input's units.
@@ -22,82 +30,86 @@ export function summarise(samples) {
   };
 }
 
+/** Run `call` once and return its result together with how long it took. */
+export async function timeOnce(call) {
+  const started = performance.now();
+  const result = await call();
+  return { result, milliseconds: performance.now() - started };
+}
+
 /**
- * Time each labelled operation, interleaving them sample by sample.
+ * Time each labelled call, interleaving them sample by sample.
  *
  * Interleaving matters: running every CPU sample and then every GPU sample lets
  * thermal drift land entirely on the second one. Alternating cancels it.
- *
- * The first call of each operation is timed separately as `cold`, before any
- * warmup, because the first GPU call also pays shader compilation and pipeline
- * creation — averaging that into the steady-state figure would hide both.
  */
-export async function timeInterleaved(operations, { warmup = 2, samples = 7 } = {}) {
-  const labels = Object.keys(operations);
-
-  const cold = {};
-  for (const label of labels) {
-    const started = performance.now();
-    await operations[label]();
-    cold[label] = performance.now() - started;
-  }
+export async function timeInterleaved(calls, { warmup = 2, samples = 7 } = {}) {
+  const labels = Object.keys(calls);
 
   for (let round = 0; round < warmup; round++) {
     for (const label of labels) {
-      await operations[label]();
+      await calls[label]();
     }
   }
 
   const timings = Object.fromEntries(labels.map((label) => [label, []]));
   for (let round = 0; round < samples; round++) {
     for (const label of labels) {
-      const started = performance.now();
-      await operations[label]();
-      timings[label].push(performance.now() - started);
+      const { milliseconds } = await timeOnce(calls[label]);
+      timings[label].push(milliseconds);
     }
   }
 
-  return Object.fromEntries(
-    labels.map((label) => [label, { coldMs: cold[label], ...summarise(timings[label]) }]),
-  );
+  return Object.fromEntries(labels.map((label) => [label, summarise(timings[label])]));
 }
 
 /**
- * Bytes allocated while `operation` runs.
+ * Collect garbage until `arrayBuffers` stops changing.
  *
- * Measured as the growth in `arrayBuffers`, which is where this library's memory
- * actually lives: `Uint8ClampedArray`, `Uint32Array` and friends keep their backing
- * stores outside the JS heap, so `heapUsed` barely moves however many buffers a
- * call copies. A 64 MiB churn of typed arrays shows up as 0.01 MiB of `heapUsed`
- * and 64 MiB of `arrayBuffers`.
- *
- * A plain before/after delta is enough, and is deliberately preferred to sampling
- * on a timer. Backing stores are not reclaimed until garbage collection, so an
- * intermediate buffer that was allocated and dropped is still counted when the call
- * returns — including inside a *synchronous* operation, where no timer could ever
- * have fired. That blind spot is why the CPU codec, whose inner loop never yields,
- * was previously unmeasurable.
- *
- * `heapUsed` is kept alongside it because boxed `number[]` intermediates do live on
- * the JS heap, and those are worth seeing separately.
- *
- * The one case this misses is a collection running mid-operation, which would
- * undercount; `collectionRan` reports when that is known to have happened.
+ * `gc()` returns before typed-array memory is handed back: the drop only shows up a
+ * tick later, sometimes after a second collection. Measuring from an unsettled start
+ * lets that late drop cancel out part of the call's own allocations.
  */
-export async function measureAllocation(operation) {
-  globalThis.gc?.();
-  const before = process.memoryUsage();
-  await operation();
-  const after = process.memoryUsage();
+async function settleMemory() {
+  let previous = -1;
+  for (let round = 0; round < MAX_SETTLE_ROUNDS; round++) {
+    globalThis.gc();
+    await nextTick();
+    const current = process.memoryUsage().arrayBuffers;
+    if (current === previous) {
+      return;
+    }
+    previous = current;
+  }
+}
 
-  const arrayBufferBytes = after.arrayBuffers - before.arrayBuffers;
+/**
+ * Bytes allocated while `call` runs, measured `ALLOCATION_SAMPLES` times from a
+ * settled start.
+ *
+ * Typed arrays keep their data outside the JS heap, so copying an image shows up in
+ * `arrayBuffers`, not `heapUsed`; heap growth is added on top for boxed `number[]`
+ * intermediates. A large call usually triggers a collection partway through, which
+ * trims the heap part — but the same way on every run, so the total still compares
+ * cleanly. Its spread across samples is memory's own noise estimate.
+ *
+ * Needs Node's `--expose-gc` flag.
+ */
+export async function measureAllocation(call) {
+  const arrayBufferBytes = [];
+  const heapBytes = [];
+  for (let sample = 0; sample < ALLOCATION_SAMPLES; sample++) {
+    await settleMemory();
+    const before = process.memoryUsage();
+    await call();
+    const after = process.memoryUsage();
+    arrayBufferBytes.push(after.arrayBuffers - before.arrayBuffers);
+    heapBytes.push(after.heapUsed - before.heapUsed);
+  }
   return {
-    // Typed-array backing stores: the bulk of what this library allocates.
-    arrayBufferBytes: Math.max(0, arrayBufferBytes),
-    // Boxed JS objects, e.g. a `number[]` materialised from a readback.
-    heapBytes: Math.max(0, after.heapUsed - before.heapUsed),
-    collectionRan: arrayBufferBytes < 0,
-    forcedGcAvailable: typeof globalThis.gc === 'function',
+    totalBytes: summarise(arrayBufferBytes.map((bytes, index) => bytes + heapBytes[index])),
+    arrayBufferBytes: summarise(arrayBufferBytes).median,
+    heapBytes: summarise(heapBytes).median,
   };
 }
 
