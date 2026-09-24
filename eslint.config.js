@@ -11,6 +11,14 @@ export default tseslint.config(
     // Dev-only Node scripts (headless verification, benchmark) — not part of the
     // isomorphic library, so they may use Node globals.
     files: ['benchmark/**/*.mjs'],
-    languageOptions: { globals: { console: 'readonly', process: 'readonly' } },
+    languageOptions: {
+      globals: {
+        console: 'readonly',
+        process: 'readonly',
+        performance: 'readonly',
+        setImmediate: 'readonly',
+        URL: 'readonly',
+      },
+    },
   },
 );
