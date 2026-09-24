@@ -1,9 +1,7 @@
-// The benchmark matrix: which workloads are measured, and the deterministic
-// fixtures they run against.
+// What the benchmark runs: a list of cases, each one operation on one carrier size
+// with one codec setting.
 
-import { createPixelBuffer } from '../dist/index.js';
-
-/** What a case times: hiding a payload in a carrier, or reading it back out. */
+/** What a case measures: hiding a payload in a carrier, or reading it back out. */
 export const Operation = Object.freeze({ ENCODE: 'encode', DECODE: 'decode' });
 
 /** Named sets of cases, picked with `--profile`. */
@@ -16,13 +14,11 @@ const PayloadSize = Object.freeze({ TINY: 'tiny', FULL: 'full' });
 const PAYLOAD_FRACTIONS = { [PayloadSize.TINY]: 0, [PayloadSize.FULL]: 1 };
 
 /**
- * Two profiles. `quick` is for repeated runs — an agent checking whether a change
- * helped — and stays within a few seconds. `full` sweeps the whole matrix for a
- * release and takes minutes.
+ * Two profiles. `quick` is for repeated runs, such as an agent checking whether a
+ * change helped, and takes seconds. `full` covers every combination, for a release.
  *
- * Sizes step by roughly root-2 rather than doubling. The cost fit needs several
- * points to mean anything, and three would let a single noisy measurement swing the
- * derived crossover; the intermediate sides add points where they are cheap.
+ * Carrier sides grow by about √2, so each step doubles the carrier's size. More
+ * steps pin down more precisely the size from which the GPU starts to win.
  */
 export const PROFILES = {
   [Profile.QUICK]: {
@@ -58,34 +54,11 @@ function countSlots(channelMasks) {
 }
 
 /**
- * A carrier with deterministic, non-uniform content. The same formula as the
- * verification fixtures: identical bytes on every run and every machine, so two
- * benchmark results are always comparable.
- */
-export function makeCarrierImage(width, height, channels) {
-  const data = new Uint8ClampedArray(width * height * channels);
-  for (let index = 0; index < data.length; index++) {
-    data[index] = (index * 37 + 11) & 0xff;
-  }
-  return createPixelBuffer(data, width, height, channels);
-}
-
-/** A deterministic payload of `length` bytes. */
-export function makePayload(length) {
-  const payload = new Uint8Array(length);
-  for (let index = 0; index < length; index++) {
-    payload[index] = (index * 13 + 7) & 0xff;
-  }
-  return payload;
-}
-
-/**
  * Expand a profile into individual cases.
  *
- * Every case carries a stable `id` so results can be diffed against a baseline
- * across runs, and the workload descriptors (`carrierBytes`, `slotsPerPixel`, ...)
- * that turn a duration into a throughput and act as invariants — if `slotsPerPixel`
- * changes for a given id, the workload changed, not just its speed.
+ * Each case has a stable `id`, so a run can be compared against a baseline, and a
+ * `group`: the same settings without the carrier size, so all sizes of one setting
+ * can be read together.
  */
 export function buildCases(profileName) {
   const profile = PROFILES[profileName];
@@ -99,18 +72,19 @@ export function buildCases(profileName) {
   for (const operation of profile.operations) {
     for (const channels of profile.channelCounts) {
       for (const channelMasks of profile.channelMaskSets) {
+        const slotsPerPixel = countSlots(channelMasks);
         for (const side of profile.sides) {
           for (const payload of profile.payloads) {
-            const slotsPerPixel = countSlots(channelMasks);
-            const carrierBytes = side * side * channels;
+            const settings = `${operation}/ch${channels}/slots${slotsPerPixel}`;
             cases.push({
-              id: `${operation}/ch${channels}/slots${slotsPerPixel}/${side}x${side}/${payload}`,
+              id: `${settings}/${side}x${side}/${payload}`,
+              group: `${settings}/${payload}`,
               operation,
               channels,
               channelMasks,
               slotsPerPixel,
               side,
-              carrierBytes,
+              carrierBytes: side * side * channels,
               payloadFraction: PAYLOAD_FRACTIONS[payload],
               payloadLabel: payload,
             });

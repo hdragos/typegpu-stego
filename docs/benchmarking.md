@@ -1,14 +1,128 @@
-# Benchmarking the GPU backend
+# Benchmarking
 
-How to run the CPU-vs-GPU benchmark, and the correctness proof it depends on,
-headless in Node using [Dawn](https://dawn.googlesource.com/dawn) — and how to set
-that up on an Apple (M2) and an NVIDIA (RTX) machine.
+When the GPU backend first ran, it was slower than the CPU at every carrier size:
+between 5 and 23 times slower. These benchmarks give us numbers to track while fixing
+that (#18), and tell us from which carrier size the GPU is worth using.
 
-The benchmark itself — the size sweeps, timing, and memory reporting — is tracked
-in issue #17. This document covers the **Dawn setup** it runs on, which exists
-today.
+Two things are measured: speed and memory. Each is described below: what it
+measures, why we measure it, and how. The results are read by people, in a Markdown
+report, and by development agents, which compare a run against a baseline to see
+whether a change helped.
 
-## Why Node + Dawn, not the browser
+## The benchmarks
+
+### Speed
+
+**What.** How long one encode or decode call takes on the CPU and on the GPU, for
+carrier images from 64 KiB to 1 MiB (up to 4 MiB in the full profile). The result is
+the median time in milliseconds, and the GPU's speedup over the CPU: above 1 the GPU
+is faster, below 1 it is slower. From those, the report reads off the smallest
+carrier from which the GPU is faster at every larger size, which is the value
+`DEFAULT_MIN_GPU_BYTES` should be set from.
+
+**Why.** The GPU path is slower than the CPU at every size we measure. This is the
+number the GPU work has to move, and it shows from which carrier size switching to the
+GPU pays off.
+
+**How.** Each case first runs once on both backends, to check that the GPU output
+matches the CPU's byte for byte. Then come 2 untimed warm-up rounds and 7 timed
+rounds. Within each round the CPU and GPU calls alternate, so a change in the
+machine's speed (heat, background work) affects both equally. The median of the 7 is
+kept, because a single garbage-collection pause would skew an average.
+
+### Memory
+
+**What.** How many bytes one encode or decode call allocates, shown as a multiple of
+the carrier's size: 1.0 means the call allocated about one copy of the image.
+
+**Why.** It explains the slowdown. Around the actual GPU work, the GPU path allocates
+the equivalent of 36 to 47 copies of the carrier per encode, and 22 to 31 per decode,
+all in JavaScript. The CPU path allocates about one copy per encode, and a tenth of
+one per decode, which only allocates the payload. Bringing the GPU number down is
+most of the work of making the GPU faster.
+
+**How.** Before each measurement, garbage is collected until memory stops changing:
+`gc()` returns before typed-array memory is actually released, so measuring too early
+undercounts the call. Then memory is read, one call runs, and memory is read again.
+The growth is counted in two places: `arrayBuffers`, where typed arrays keep their
+data, and the JavaScript heap, for plain arrays of numbers. This is repeated 5 times
+and the median kept.
+
+## Running them
+
+Check correctness on the machine first (see [Check correctness first](#check-correctness-first)),
+then run:
+
+```bash
+pnpm benchmark                     # quick profile
+pnpm benchmark -- --profile full   # every combination
+```
+
+This writes `benchmark/results/<profile>.json` and a Markdown report next to it.
+Results are gitignored: they only mean something on the machine that produced them.
+
+`quick` takes seconds and is meant to be rerun constantly, by a person iterating or by
+an agent checking a change. `full` covers both channel counts, two mask sets, seven
+sizes and two payload sizes, for a release.
+
+A case fails when the GPU output differs from the CPU's, or when the GPU codec fell
+back to the CPU, since a fallback would pass the byte check by producing the CPU's own
+output. Failed cases are listed in the result file and the report, left out of the
+measurements, and make the run exit non-zero.
+
+### Comparing against a baseline
+
+Save a baseline once, on the code you want to compare against, then compare any later
+run with it:
+
+```bash
+pnpm benchmark -- --out benchmark/results/baseline.json   # before the change
+pnpm benchmark                                            # after the change
+pnpm benchmark:compare -- benchmark/results/baseline.json benchmark/results/quick.json
+```
+
+It reports, per case, whether speed and memory **improved**, **regressed**, or stayed
+**unchanged**. The exit code is the verdict, so an agent can act on it directly:
+
+| exit | meaning                                                                |
+| ---- | ---------------------------------------------------------------------- |
+| 0    | nothing regressed                                                      |
+| 1    | at least one metric regressed                                          |
+| 2    | the files can't be compared: different schema or environment, bad data |
+| 3    | the current run is incomplete: cases failed or are missing from it     |
+
+An incomplete run outranks a regression: the cases it lost can't be vouched for.
+
+The threshold is noise-aware. A change must clear both a 5% floor and twice that
+metric's relative spread in that case, measured separately for speed and for memory,
+so a jittery case has to move further than a stable one before anything is claimed
+about it.
+
+A comparison is refused (exit 2) when the adapter, the platform, or the typegpu and
+webgpu versions differ between the two files. A number measured on other hardware is
+a different experiment, not a regression. A missing or malformed number is refused
+the same way, rather than read as a regression.
+
+### Known limits
+
+- Large calls usually trigger a garbage collection partway through, which frees some
+  of the call's own heap intermediates, so the heap part of the memory figure is net
+  growth rather than a strict total. It happens the same way on every run, so the
+  figure still compares cleanly between runs. The memory benchmark needs
+  `--expose-gc`; `pnpm benchmark` passes it, and the run refuses to start without it.
+- Speed thresholds come from the spread _within_ one run. Noise _between_ runs is not
+  captured yet, so an occasional false "regressed" on speed is possible.
+- The "GPU faster from" size is only as precise as the step between measured sizes.
+- VRAM is not observable: WebGPU has no API for it.
+- Timing is wall-clock around the public API. That is what a caller pays, but it can't
+  say where inside a GPU call the time goes.
+
+## Setup: running the GPU in Node
+
+The benchmarks run headless in Node, using [Dawn](https://dawn.googlesource.com/dawn)
+for WebGPU, on an Apple (M2) or an NVIDIA (RTX) machine.
+
+### Why Node + Dawn, not the browser
 
 - **Scriptable**, with no browser automation.
 - **Measures host memory** (`process.memoryUsage`), which the browser cannot.
@@ -19,7 +133,7 @@ today.
 The browser harness in `verify/` remains the way to check real browser overhead and
 Safari when that matters.
 
-## Setup
+### Install
 
 It is one devDependency, `webgpu`. `pnpm install` pulls it, and its tarball bundles
 a prebuilt Dawn binary for every supported platform, so there is **no download and
@@ -41,7 +155,7 @@ does not need to be listed in `onlyBuiltDependencies`.
 At run time you need a real GPU driver (a given on any dev machine or the RTX box)
 and no sandbox blocking GPU access.
 
-## Running
+### Check correctness first
 
 Always confirm correctness before trusting any timing:
 
@@ -49,119 +163,12 @@ Always confirm correctness before trusting any timing:
 pnpm verify:node
 ```
 
-This builds the library and runs `benchmark/verify-node.mjs`, which asserts that GPU
-output is byte-identical to the CPU codec across RGBA, RGB, and a partial block. It
+This builds the library and runs `benchmark/verify-node.mjs`, which asserts that the GPU
+codec really ran on the GPU and that its output is byte-identical to the CPU codec across RGBA, RGB, and a partial block. It
 prints the adapter it ran on and exits non-zero on any mismatch. On an M2 Pro it
 reports `apple/apple-m2-pro (metal-3)` and passes 3/3.
 
-### The benchmark
-
-```bash
-pnpm benchmark                                    # quick profile
-pnpm benchmark -- --profile full                  # the whole matrix
-```
-
-Writes `benchmark/results/<profile>.json` (the source of truth) and a Markdown
-report beside it. Results are gitignored: they describe one machine, so they are
-recorded per machine rather than shared.
-
-Two profiles. `quick` stays within seconds and is meant to be re-run constantly —
-by a person iterating, or by an agent checking whether a change helped. `full`
-sweeps both channel counts, several mask sets, four sizes and both payload
-extremes, and is meant for a release.
-
-Every case is **correctness-checked against the CPU codec before its timings are
-kept**, so a row in the report means that backend produced the right bytes. A case
-also fails if the GPU codec fell back to the CPU, because a fallback would pass the
-byte check by producing the CPU's own output. Failed cases are listed in the result
-file and the report, left out of the timings, and the run exits non-zero.
-
-### What is measured
-
-- **Time** — median, p95, min and standard deviation over the timed samples. The
-  GPU's **cold start** is recorded once per operation, not per case: only the first
-  GPU call of each operation in a run pays shader compilation and pipeline
-  creation, and every later call reuses them, even from a new codec.
-- **Memory** — bytes allocated during the call, reported as an **amplification
-  ratio**: bytes per byte of carrier, roughly how many copies of the image a call
-  makes. Most of it shows up in `arrayBuffers`, because typed arrays keep their data
-  outside the JS heap — a 64 MiB churn of typed arrays registers as 0.01 MiB of
-  `heapUsed` and 64 MiB of `arrayBuffers`. Heap growth is added on top for boxed
-  `number[]` intermediates. Each figure is the median of five measurements, each
-  taken after collecting garbage until memory stops moving: `gc()` returns before
-  typed-array memory is actually released, so an unsettled start undercounts the
-  call.
-- **Workload descriptors** — carrier bytes, payload bytes, slots per pixel. These
-  are deterministic given the inputs rather than measurements, and serve both as
-  the denominator for throughput and as invariants: if they change for a given case
-  id, the workload changed and not just its speed.
-
-CPU and GPU samples are **interleaved** rather than run in separate batches, so
-thermal drift lands on both equally instead of on whichever ran second.
-
-### Fixed cost, marginal cost, and the crossover
-
-The report fits `time = fixed + perByte x carrierBytes` across each size sweep by
-least squares, over five sizes in `quick` and seven in `full` — enough that one
-noisy measurement cannot swing the result. Each group carries the weaker of its two
-fits as `rSquared`; below 0.9 the points are scattered enough that the derived
-crossover should not be quoted as a number. The intercept is the overhead a call pays regardless of size, the
-slope is the marginal cost, and where the two backends' fits intersect is the
-**crossover** — the value `DEFAULT_MIN_GPU_BYTES` should be set from.
-
-Deriving it this way needs no instrumentation inside the library, which matters
-because that dispatch code is due to be rewritten (#18). A crossover of `null`
-means the GPU never wins: its marginal cost is no better than the CPU's, so the
-fixed overhead is never repaid.
-
-### Comparing against a baseline
-
-```bash
-pnpm benchmark:compare -- benchmark/results/baseline.json benchmark/results/quick.json
-```
-
-Reports, per case and metric, whether it **improved**, **regressed**, or is
-**unchanged**. This is the mode meant for an automated caller, so the exit code is
-the verdict:
-
-| exit | meaning                                                                |
-| ---- | ---------------------------------------------------------------------- |
-| 0    | nothing regressed                                                      |
-| 1    | at least one metric regressed                                          |
-| 2    | the files can't be compared: different schema or environment, bad data |
-| 3    | the current run is incomplete: cases failed or are missing from it     |
-
-An incomplete run outranks a regression: the cases it lost can't be vouched for.
-
-The threshold is noise-aware. A change must clear both a 5% floor and twice the
-relative spread of that metric in that case — time against the spread of its timed
-samples, memory against the spread of its allocation samples — so a jittery case has
-to move further than a stable one before anything is claimed about it.
-
-Comparison is **refused** (exit 2) when the adapter, platform, or the typegpu and
-webgpu versions differ between the two files. A number measured on other hardware
-is a different experiment, not a regression, and a comparison that looked
-authoritative there would be worse than none. A missing or malformed number is
-refused the same way, rather than read as a regression.
-
-### Known limits
-
-- Large calls usually trigger a garbage collection partway through, which frees
-  some of the call's own heap intermediates, so the heap part of the memory figure
-  is net growth rather than a strict total. It happens the same way on every run,
-  so the figure still compares cleanly between runs. The memory measurement needs
-  `--expose-gc`; `pnpm benchmark` passes it, and the run refuses to start without
-  it.
-- Time thresholds come from the spread _within_ one run. Noise _between_ runs is
-  not captured yet, so an occasional false "regressed" on time is possible.
-- **VRAM is not observable.** WebGPU exposes no API for it, so device-side usage can
-  only be computed from the buffers a call allocates, never measured.
-- Timing is wall-clock around the public API. That is the right measure for the
-  crossover, since end-to-end cost is what a caller pays, but it cannot say _where_
-  inside a GPU call the time went. Timestamp queries would answer that and are a
-  reasonable later addition.
-
-## Acquiring the device
+### Acquiring the device
 
 All Node tooling gets its device from `benchmark/device.mjs`:
 
@@ -200,7 +207,7 @@ prefer it to `process.exit()`, which would also discard pending output. Set
 Inject the returned device into the codec the same way any consumer would:
 `createLsbCodec({ gpu: device })`.
 
-## Per-platform notes
+### Per-platform notes
 
 - **macOS (M2):** Metal. Verified — `pnpm verify:node` passes 3/3.
 - **NVIDIA RTX:** Windows uses D3D12, Linux uses Vulkan. The prebuilt is bundled, so
@@ -225,7 +232,7 @@ Inject the returned device into the codec the same way any consumer would:
   > Run `pnpm verify:node` first: correctness must pass on that hardware before any
   > timing is worth collecting.
 
-## Reproducibility
+### Reproducibility
 
 For an M2-vs-RTX comparison to mean anything:
 
@@ -236,7 +243,7 @@ For an M2-vs-RTX comparison to mean anything:
   Benchmarking needs a real machine — a self-hosted GPU runner, or a manual run per
   release.
 
-## Two Node-specific gotchas (why the helper does what it does)
+### Two Node-specific gotchas (why the helper does what it does)
 
 Do not "simplify" these away — the headless proof segfaulted without them:
 
@@ -248,7 +255,7 @@ Do not "simplify" these away — the headless proof segfaulted without them:
    garbage-collected mid-use and the process crashes. The helper pins the instance
    for the process lifetime.
 
-## Boundary
+### Boundary
 
 This is all dev-only. `webgpu` is a devDependency and never enters the published
 package (`files: ["dist"]`), and the library keeps no GPU-native runtime dependency.

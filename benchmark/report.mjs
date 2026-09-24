@@ -1,19 +1,23 @@
-// Renders a benchmark result file as Markdown, for human readers. The JSON is the
-// source of truth; this is a view of it, never edited by hand.
+// Renders a result file as Markdown for human readers. The JSON is the source of
+// truth; this is a view of it, never edited by hand.
 
 import { Backend } from '../dist/index.js';
+import { speedup } from './analysis.mjs';
 
 const KIB = 1024;
 const MIB = 1024 * 1024;
 
 function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return 'n/a';
   if (bytes >= MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
   if (bytes >= KIB) return `${(bytes / KIB).toFixed(0)} KiB`;
   return `${bytes} B`;
 }
 
 const formatMs = (milliseconds) => `${milliseconds.toFixed(2)} ms`;
+
+/** What one call allocated, as a multiple of its carrier's size. */
+const copiesOfCarrier = (result, backend) =>
+  result.memory[backend].totalBytes.median / result.carrierBytes;
 
 function renderEnvironment(environment) {
   return [
@@ -33,28 +37,6 @@ function renderEnvironment(environment) {
   ].join('\n');
 }
 
-function renderResults(results) {
-  const lines = [
-    '## Results',
-    '',
-    'Median of the timed samples. Speedup above 1.00 means the GPU is faster.',
-    '',
-    '| Case | Carrier | CPU | GPU | Speedup | CPU mem/byte | GPU mem/byte |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-  ];
-  for (const result of results) {
-    lines.push(
-      `| \`${result.id}\` | ${formatBytes(result.carrierBytes)} ` +
-        `| ${formatMs(result.timings[Backend.CPU].median)} ` +
-        `| ${formatMs(result.timings[Backend.GPU].median)} | ${result.speedup.toFixed(2)}x ` +
-        `| ${result.memoryAmplification[Backend.CPU].toFixed(2)}x ` +
-        `| ${result.memoryAmplification[Backend.GPU].toFixed(2)}x |`,
-    );
-  }
-  lines.push('');
-  return lines.join('\n');
-}
-
 function renderFailures(failures) {
   if (failures.length === 0) {
     return '';
@@ -71,75 +53,64 @@ function renderFailures(failures) {
   ].join('\n');
 }
 
-function renderColdStart(coldStartMs) {
-  const perOperation = Object.entries(coldStartMs)
-    .map(([operation, milliseconds]) => `${operation} ${formatMs(milliseconds)}`)
-    .join(', ');
+function renderGpuFasterFrom(gpuFasterFrom) {
   return [
-    '## GPU cold start',
+    '## From what size is the GPU faster?',
     '',
-    `First GPU call of each operation in this run: ${perOperation}. Only that call`,
-    'pays shader compilation and pipeline creation; every later call, even from a new',
-    'codec, reuses them, so the timings below leave it out.',
+    'For each setting, the smallest carrier from which the GPU beat the CPU at every',
+    'larger size measured. It is only as precise as the step between sizes, and it is',
+    'the value `DEFAULT_MIN_GPU_BYTES` should be set from.',
+    '',
+    '| Setting | GPU faster from |',
+    '| --- | ---: |',
+    ...gpuFasterFrom.map(({ group, fromBytes }) => {
+      const answer = fromBytes === null ? 'not within the measured sizes' : formatBytes(fromBytes);
+      return `| \`${group}\` | ${answer} |`;
+    }),
     '',
   ].join('\n');
 }
 
-function renderGroups(groups) {
+function renderResults(results) {
   const lines = [
-    '## Cost model and crossover',
+    '## Speed and memory',
     '',
-    'Least-squares fit of `time = fixed + perByte x carrierBytes` across each size',
-    'sweep. The fixed term is the overhead a call pays regardless of size; the',
-    'crossover is where the GPU fit overtakes the CPU fit — the value',
-    '`DEFAULT_MIN_GPU_BYTES` should be set from.',
+    'Speed is the median time of one call; a speedup above 1.00 means the GPU is',
+    'faster. Memory is what one call allocates, as a multiple of the carrier size:',
+    'about 1.00 means one copy of the image.',
     '',
-    '| Group | CPU fixed | CPU throughput | GPU fixed | GPU throughput | Crossover | Fit |',
+    '| Case | Carrier | CPU time | GPU time | Speedup | CPU memory | GPU memory |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
-  for (const group of groups) {
-    const throughput = (fit) =>
-      fit?.throughputMBps ? `${fit.throughputMBps.toFixed(0)} MB/s` : 'n/a';
-    const fixed = (fit) => (fit ? formatMs(fit.fixedMs) : 'n/a');
-    const crossover =
-      group.crossoverBytes === null ? '**never**' : formatBytes(group.crossoverBytes);
-    const worstFit = [group.cpuFit, group.gpuFit]
-      .filter((fit) => fit?.rSquared !== null && fit?.rSquared !== undefined)
-      .reduce((worst, fit) => Math.min(worst, fit.rSquared), 1);
-    const quality = Number.isFinite(worstFit)
-      ? `r²=${worstFit.toFixed(3)}${worstFit < 0.9 ? ' ⚠' : ''}`
-      : 'n/a';
+  for (const result of results) {
     lines.push(
-      `| \`${group.group}\` | ${fixed(group.cpuFit)} | ${throughput(group.cpuFit)} ` +
-        `| ${fixed(group.gpuFit)} | ${throughput(group.gpuFit)} | ${crossover} | ${quality} |`,
+      `| \`${result.id}\` | ${formatBytes(result.carrierBytes)} ` +
+        `| ${formatMs(result.speed[Backend.CPU].median)} ` +
+        `| ${formatMs(result.speed[Backend.GPU].median)} ` +
+        `| ${speedup(result).toFixed(2)}x ` +
+        `| ${copiesOfCarrier(result, Backend.CPU).toFixed(2)}x ` +
+        `| ${copiesOfCarrier(result, Backend.GPU).toFixed(2)}x |`,
     );
   }
-  lines.push('');
-  lines.push('A crossover of **never** means the GPU fit has no marginal advantage over');
-  lines.push('the CPU at any size — the fixed overhead is never repaid.');
-  lines.push('');
-  lines.push('`r²` is the weaker of the two fits. Below 0.9 (flagged) the points are');
-  lines.push('scattered enough that the derived crossover should not be quoted as a');
-  lines.push('number — re-run, or widen the size sweep.');
   lines.push('');
   return lines.join('\n');
 }
 
 /** Render a full result file as a Markdown report. */
-export function renderMarkdown(report) {
+export function renderMarkdown(resultFile) {
   return [
     '# Benchmark report',
     '',
-    `Profile \`${report.profile}\`, generated ${report.generatedAt}.`,
-    'Generated from the result JSON by `benchmark/report.mjs` — do not edit by hand.',
+    `Profile \`${resultFile.profile}\`, generated ${resultFile.generatedAt}.`,
+    'Generated from the result JSON by `benchmark/report.mjs`; do not edit by hand.',
+    'What each benchmark measures, and why, is explained in `docs/benchmarking.md`.',
     '',
-    'Every case is correctness-checked against the CPU codec before its timings are',
-    'kept, so a row appearing here means that backend produced the right bytes.',
+    'Every case is checked against the CPU codec before it is measured, so a row here',
+    'means the GPU produced the right bytes.',
     '',
-    renderEnvironment(report.environment),
-    renderFailures(report.failures),
-    renderColdStart(report.coldStartMs),
-    renderGroups(report.groups),
-    renderResults(report.results),
+    renderEnvironment(resultFile.environment),
+    renderFailures(resultFile.failures),
+    renderGpuFasterFrom(resultFile.gpuFasterFrom),
+    renderResults(resultFile.results),
   ].join('\n');
 }
