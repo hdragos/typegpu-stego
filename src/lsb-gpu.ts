@@ -576,18 +576,21 @@ async function encodeOnGpu(
     const numWords = carrierWords.length;
     const blockCount = Math.ceil(numWords / wordsPerBlock);
 
+    // Typed arrays go straight in: TypeGPU copies them into the buffer in one go,
+    // while a plain array of numbers is written one element at a time. Converting
+    // the carrier to a plain array first was most of the cost of a GPU encode.
     const carrierBuffer = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords)
       .$usage('storage');
     // A zero-length storage buffer is invalid, so keep at least one word.
     const streamBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)), [
-        ...streamWords,
-        ...(streamWords.length === 0 ? [0] : []),
-      ])
+      .createBuffer(
+        gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)),
+        streamWords.length > 0 ? streamWords : new Uint32Array(1),
+      )
       .$usage('storage');
     const planBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
@@ -664,10 +667,10 @@ async function decodeOnGpu(
     const startSlot = startBit % slotsPerPixel;
 
     const carrierBuffer = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
       .$usage('storage');
     const planBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
