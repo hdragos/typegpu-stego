@@ -223,21 +223,43 @@ export function flattenPlan(plan: EmbedPlan): Uint32Array {
 }
 
 /**
- * Repack a GPU readback into exactly `byteLength` bytes.
+ * Copy the first `byteLength` bytes out of a mapped GPU buffer range.
  *
- * `output.read()` yields a word array whose byte length is rounded up to a whole
- * number of `u32`s, so its final word can carry up to three bytes beyond the real
- * data — for decode, genuine bits harvested from carrier planes past the payload.
- * `.slice()` returns an exactly-sized, owned buffer rather than a view over the
- * padded one, so the result matches the CPU codec byte-for-byte at the
- * `ArrayBuffer` level too: a caller reading `result.buffer.byteLength` sees the
- * payload length, not up to three trailing carrier bytes.
- *
- * A free function so this repacking is unit-testable in Node, where the GPU decode
- * path that calls it never runs.
+ * The copy is owned and exactly sized. Owned, because a mapped range stops being
+ * readable once its buffer is unmapped. Exactly sized, because GPU buffers hold whole
+ * 32-bit words: a 5-byte payload sits in 8, and the 3 extra bytes are real bits from
+ * the carrier rather than padding, so they must not leak into the result.
  */
-export function wordsToBytes(words: readonly number[], byteLength: number): Uint8Array {
-  return new Uint8Array(Uint32Array.from(words).buffer, 0, byteLength).slice();
+export function copyMappedBytes(mapped: ArrayBuffer, byteLength: number): Uint8Array {
+  return new Uint8Array(mapped, 0, byteLength).slice();
+}
+
+/**
+ * Read `byteLength` bytes back from a GPU storage buffer.
+ *
+ * TypeGPU's `read()` decodes a buffer into a plain array of numbers one element at a
+ * time, which for a whole image costs far more than the transfer itself. Copying the
+ * raw bytes into a mappable staging buffer and taking them out in one go avoids that.
+ */
+async function readBytes(
+  device: GPUDevice,
+  buffer: GPUBuffer,
+  byteLength: number,
+): Promise<Uint8Array> {
+  const size = Math.ceil(byteLength / BYTES_PER_WORD) * BYTES_PER_WORD;
+  const staging = device.createBuffer({
+    size,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  try {
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
+    device.queue.submit([encoder.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    return copyMappedBytes(staging.getMappedRange(), byteLength);
+  } finally {
+    staging.destroy();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,18 +598,21 @@ async function encodeOnGpu(
     const numWords = carrierWords.length;
     const blockCount = Math.ceil(numWords / wordsPerBlock);
 
+    // Typed arrays go straight in: TypeGPU copies them into the buffer in one go,
+    // while a plain array of numbers is written one element at a time. Converting
+    // the carrier to a plain array first was most of the cost of a GPU encode.
     const carrierBuffer = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords)
       .$usage('storage');
     // A zero-length storage buffer is invalid, so keep at least one word.
     const streamBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)), [
-        ...streamWords,
-        ...(streamWords.length === 0 ? [0] : []),
-      ])
+      .createBuffer(
+        gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)),
+        streamWords.length > 0 ? streamWords : new Uint32Array(1),
+      )
       .$usage('storage');
     const planBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
@@ -617,14 +642,13 @@ async function encodeOnGpu(
       .with(bindGroup)
       .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
-    const words = await output.read();
+    const bytes = await readBytes(device, root.unwrap(output), carrierImage.data.length);
     const error = await device.popErrorScope();
     if (error) {
       throw new GpuDispatchError(`GPU validation error during encode: ${error.message}`);
     }
 
-    const bytes = new Uint8Array(Uint32Array.from(words).buffer, 0, carrierImage.data.length);
-    return { ...carrierImage, data: new Uint8ClampedArray(bytes) };
+    return { ...carrierImage, data: new Uint8ClampedArray(bytes.buffer) };
   } finally {
     root.destroy();
   }
@@ -664,10 +688,10 @@ async function decodeOnGpu(
     const startSlot = startBit % slotsPerPixel;
 
     const carrierBuffer = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), Array.from(carrierWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
       .$usage('storage');
     const planBuf = root
-      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), Array.from(planWords))
+      .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
     const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
     const params = root
@@ -696,13 +720,13 @@ async function decodeOnGpu(
       .with(bindGroup)
       .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
-    const words = await output.read();
+    const payload = await readBytes(device, root.unwrap(output), count);
     const error = await device.popErrorScope();
     if (error) {
       throw new GpuDispatchError(`GPU validation error during decode: ${error.message}`);
     }
 
-    return wordsToBytes(words, count);
+    return payload;
   } finally {
     root.destroy();
   }

@@ -12,7 +12,7 @@ import {
   decodeBlockSizing,
   packBytesToWords,
   flattenPlan,
-  wordsToBytes,
+  copyMappedBytes,
   byteOfWord,
   bitOfByte,
   setBitPlane,
@@ -255,25 +255,35 @@ describe('packing helpers', () => {
   });
 });
 
-describe('wordsToBytes (GPU readback repacking)', () => {
-  it('returns exactly byteLength bytes, dropping word padding', () => {
-    // 5 payload bytes pack into 2 words; the readback's last word carries 3
-    // extra bytes (here real values, to prove they are dropped not just zeroed).
+describe('copyMappedBytes (GPU readback)', () => {
+  // What a staging buffer maps: whole little-endian words.
+  const mappedWords = (words: number[]) => Uint32Array.from(words).buffer;
+
+  it('returns exactly byteLength bytes, dropping the rest of the last word', () => {
+    // 5 payload bytes span 2 words; the last word's 3 extra bytes hold real values,
+    // to prove they are dropped rather than just zeroed.
     // Little-endian: [1,2,3,4] -> 0x04030201, [5,6,7,8] -> 0x08070605.
-    const bytes = wordsToBytes([0x04030201, 0x08070605], 5);
+    const bytes = copyMappedBytes(mappedWords([0x04030201, 0x08070605]), 5);
     expect(Array.from(bytes)).toEqual([1, 2, 3, 4, 5]);
     expect(bytes.length).toBe(5);
-    expect(bytes.buffer.byteLength).toBe(5); // exact — not the padded 8
+    expect(bytes.buffer.byteLength).toBe(5); // exact, not the padded 8
     expect(bytes.byteOffset).toBe(0);
   });
 
   it('is exactly sized for every remainder mod 4', () => {
     for (let byteLength = 1; byteLength <= 12; byteLength++) {
       const words = Array.from({ length: Math.ceil(byteLength / 4) }, (_, i) => i + 1);
-      const bytes = wordsToBytes(words, byteLength);
+      const bytes = copyMappedBytes(mappedWords(words), byteLength);
       expect(bytes.length).toBe(byteLength);
       expect(bytes.buffer.byteLength).toBe(byteLength);
     }
+  });
+
+  it('owns its bytes, so they survive the mapped range going away', () => {
+    const mapped = mappedWords([0x04030201]);
+    const bytes = copyMappedBytes(mapped, 4);
+    new Uint8Array(mapped).fill(0); // what unmapping does to the source, in effect
+    expect(Array.from(bytes)).toEqual([1, 2, 3, 4]);
   });
 });
 
