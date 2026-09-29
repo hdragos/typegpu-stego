@@ -7,7 +7,7 @@ import { LsbCodec, buildPlan } from './lsb';
 import {
   createLsbCodec,
   GpuLsbCodec,
-  Backend,
+  CodecBackend,
   blockSizing,
   decodeBlockSizing,
   packBytesToWords,
@@ -20,7 +20,7 @@ import {
   kernels,
   workgroupCountFor,
   maxGpuCarrierBytes,
-  GpuDispatchError,
+  GpuBackendError,
   BYTES_PER_WORD,
 } from './lsb-gpu';
 
@@ -60,25 +60,25 @@ describe('createLsbCodec', () => {
 describe('backend selection', () => {
   it('uses the CPU when there is no device, whatever the size', () => {
     const codec = new GpuLsbCodec({}, null);
-    expect(codec.backendFor(makeImage(512, 512, 4))).toBe(Backend.CPU);
+    expect(codec.backendFor(makeImage(512, 512, 4))).toBe(CodecBackend.CPU);
   });
 
   it('uses the CPU below the size threshold even with a device', () => {
     const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
-    expect(codec.backendFor(makeImage(8, 8, 4))).toBe(Backend.CPU); // 256 bytes
+    expect(codec.backendFor(makeImage(8, 8, 4))).toBe(CodecBackend.CPU); // 256 bytes
   });
 
   it('selects the GPU at or above the threshold when a device is present', () => {
     const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
-    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // exactly 1024
-    expect(codec.backendFor(makeImage(32, 32, 4))).toBe(Backend.GPU);
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(CodecBackend.GPU); // exactly 1024
+    expect(codec.backendFor(makeImage(32, 32, 4))).toBe(CodecBackend.GPU);
   });
 
   it('falls back to the CPU when the carrier exceeds the device storage limit', () => {
     // A 4 KiB storage limit is smaller than a 64x64 RGBA image (16 KiB).
     const codec = new GpuLsbCodec({ minGpuBytes: 0 }, deviceWithStorageLimit(4096));
-    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // 1024 B, fits
-    expect(codec.backendFor(makeImage(64, 64, 4))).toBe(Backend.CPU); // 16 KiB, over the limit
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(CodecBackend.GPU); // 1024 B, fits
+    expect(codec.backendFor(makeImage(64, 64, 4))).toBe(CodecBackend.CPU); // 16 KiB, over the limit
   });
 });
 
@@ -391,7 +391,7 @@ describe('kernels compile to WGSL', () => {
   });
 });
 
-describe('option validation and error types', () => {
+describe('option validation', () => {
   it('rejects a negative or non-finite minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: -1 }, null)).toThrow(RangeError);
     expect(() => new GpuLsbCodec({ minGpuBytes: NaN }, null)).toThrow(RangeError);
@@ -402,11 +402,21 @@ describe('option validation and error types', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
     expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
   });
+});
 
-  it('GpuDispatchError is part of the StegoError hierarchy', () => {
-    const error = new GpuDispatchError('boom');
+describe('CodecBackend', () => {
+  it('pins the backend names', () => {
+    // Consumers compare against these strings and benchmark result files are keyed
+    // by them, so changing one is a breaking change.
+    expect(CodecBackend).toEqual({ CPU: 'cpu', GPU: 'gpu' });
+  });
+});
+
+describe('GpuBackendError', () => {
+  it('is part of the StegoError hierarchy', () => {
+    const error = new GpuBackendError('boom');
     expect(error).toBeInstanceOf(StegoError);
     expect(error).toBeInstanceOf(Error);
-    expect(error.name).toBe('GpuDispatchError');
+    expect(error.name).toBe('GpuBackendError');
   });
 });

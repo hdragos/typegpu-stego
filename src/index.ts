@@ -5,9 +5,9 @@ export type { LsbOptions } from './lsb';
 export {
   GpuLsbCodec,
   createLsbCodec,
-  Backend,
+  CodecBackend,
   DEFAULT_MIN_GPU_BYTES,
-  GpuDispatchError,
+  GpuBackendError,
 } from './lsb-gpu';
 export type { GpuLsbOptions } from './lsb-gpu';
 export * from './gpu';

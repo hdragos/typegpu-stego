@@ -52,17 +52,21 @@ const BITS_PER_WORD = BYTES_PER_WORD * BITS_PER_BYTE;
 const WORKGROUP_SIZE = 64;
 
 /**
- * Which backend actually ran an encode/decode, reported by
- * {@link GpuLsbCodec.backendFor}. Named constants rather than bare strings (the
- * same pattern as `Framing` / `GpuMode`).
+ * Which backend runs an encode or decode, as reported by a GPU codec's `backendFor`.
+ * Named constants rather than bare strings (the same pattern as `Framing` /
+ * `GpuMode`).
+ *
+ * Not to be confused with `GpuMode`, which is what the caller asks for. This is what
+ * actually runs: under `GpuMode.AUTO` a codec still runs on the CPU when no device
+ * was found, or when the carrier is outside the size range the GPU path handles.
  */
-export const Backend = {
+export const CodecBackend = {
   CPU: 'cpu',
   GPU: 'gpu',
 } as const;
 
-/** One of the {@link Backend} values. */
-export type Backend = (typeof Backend)[keyof typeof Backend];
+/** One of the {@link CodecBackend} values. */
+export type CodecBackend = (typeof CodecBackend)[keyof typeof CodecBackend];
 
 /**
  * Default carrier-size threshold, in bytes, below which encode/decode stay on the
@@ -93,17 +97,17 @@ export function maxGpuCarrierBytes(device: GPUDevice): number {
 }
 
 /**
- * Thrown when a GPU dispatch fails — the device rejects the shader, a buffer, or
- * the compute pass. Part of the {@link StegoError} hierarchy so callers can catch
- * it distinctly rather than as a bare `Error`; the message carries the underlying
- * GPU error. A GPU failure surfaces here rather than silently falling back to the
- * CPU — automatic fallback happens only at device acquisition and the size
- * threshold, never mid-dispatch.
+ * Thrown when the GPU backend fails to run an encode or decode — the device rejects
+ * the shader, a buffer, or the compute pass. Part of the {@link StegoError} hierarchy
+ * so callers can catch it distinctly rather than as a bare `Error`; the message
+ * carries the underlying GPU error. A GPU failure surfaces here rather than silently
+ * falling back to the CPU — automatic fallback happens only at device acquisition and
+ * the size threshold, never partway through a call.
  */
-export class GpuDispatchError extends StegoError {
+export class GpuBackendError extends StegoError {
   constructor(message: string) {
     super(message);
-    this.name = 'GpuDispatchError';
+    this.name = 'GpuBackendError';
   }
 }
 
@@ -645,7 +649,7 @@ async function encodeOnGpu(
     const bytes = await readBytes(device, root.unwrap(output), carrierImage.data.length);
     const error = await device.popErrorScope();
     if (error) {
-      throw new GpuDispatchError(`GPU validation error during encode: ${error.message}`);
+      throw new GpuBackendError(`GPU validation error during encode: ${error.message}`);
     }
 
     return { ...carrierImage, data: new Uint8ClampedArray(bytes.buffer) };
@@ -723,7 +727,7 @@ async function decodeOnGpu(
     const payload = await readBytes(device, root.unwrap(output), count);
     const error = await device.popErrorScope();
     if (error) {
-      throw new GpuDispatchError(`GPU validation error during decode: ${error.message}`);
+      throw new GpuBackendError(`GPU validation error during decode: ${error.message}`);
     }
 
     return payload;
@@ -788,8 +792,8 @@ export class GpuLsbCodec implements StegoCodec {
   }
 
   /** Which backend {@link encode}/{@link decode} will use for `carrierImage`. */
-  backendFor(carrierImage: PixelBuffer): Backend {
-    return this.usesGpu(carrierImage) ? Backend.GPU : Backend.CPU;
+  backendFor(carrierImage: PixelBuffer): CodecBackend {
+    return this.usesGpu(carrierImage) ? CodecBackend.GPU : CodecBackend.CPU;
   }
 
   async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {

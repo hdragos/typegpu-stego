@@ -1,7 +1,7 @@
 // Renders a result file as Markdown for human readers. The JSON is the source of
 // truth; this is a view of it, never edited by hand.
 
-import { Backend } from '../dist/index.js';
+import { CodecBackend } from '../dist/index.js';
 import { speedup } from './analysis.mjs';
 
 const KIB = 1024;
@@ -85,11 +85,11 @@ function renderResults(results) {
   for (const result of results) {
     lines.push(
       `| \`${result.id}\` | ${formatBytes(result.carrierBytes)} ` +
-        `| ${formatMs(result.speed[Backend.CPU].median)} ` +
-        `| ${formatMs(result.speed[Backend.GPU].median)} ` +
+        `| ${formatMs(result.speed[CodecBackend.CPU].median)} ` +
+        `| ${formatMs(result.speed[CodecBackend.GPU].median)} ` +
         `| ${speedup(result).toFixed(2)}x ` +
-        `| ${copiesOfCarrier(result, Backend.CPU).toFixed(2)}x ` +
-        `| ${copiesOfCarrier(result, Backend.GPU).toFixed(2)}x |`,
+        `| ${copiesOfCarrier(result, CodecBackend.CPU).toFixed(2)}x ` +
+        `| ${copiesOfCarrier(result, CodecBackend.GPU).toFixed(2)}x |`,
     );
   }
   lines.push('');
