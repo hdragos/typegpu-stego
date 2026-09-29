@@ -2,13 +2,8 @@ export * from './pixel-buffer';
 export * from './codec';
 export { LsbCodec } from './lsb';
 export type { LsbOptions } from './lsb';
-export {
-  GpuLsbCodec,
-  createLsbCodec,
-  CodecBackend,
-  DEFAULT_MIN_GPU_BYTES,
-  GpuBackendError,
-} from './lsb-gpu';
+export { GpuLsbCodec, createLsbCodec, DEFAULT_MIN_GPU_BYTES } from './lsb-gpu';
 export type { GpuLsbOptions } from './lsb-gpu';
 export * from './gpu';
+export { CodecBackend, GpuBackendError } from './gpu-codec';
 export { Framing } from './framing';

@@ -26,13 +26,26 @@
  * The kernels are written in TypeScript (TGSL) rather than as WGSL strings, so
  * they are type-checked, share the library's real constants instead of re-typed
  * literals, and — being plain functions — can be exercised from Node. See issue #5.
+ *
+ * What any GPU codec needs, whatever its algorithm — the backend names, the GPU
+ * error, moving bytes to and from the GPU, and dispatch sizing — lives in
+ * `gpu-codec.ts`. This module keeps only what is specific to LSB.
  */
 import * as gpuData from 'typegpu/data';
 import tgpu from 'typegpu';
 import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
-import { CapacityExceededError, StegoError, type Payload, type StegoCodec } from './codec';
+import { CapacityExceededError, type Payload, type StegoCodec } from './codec';
 import { addFraming, Framing } from './framing';
 import { resolveGpuDevice, type GpuPreference } from './gpu';
+import {
+  BYTES_PER_WORD,
+  CodecBackend,
+  GpuBackendError,
+  WORKGROUP_SIZE,
+  packBytesToWords,
+  readBytes,
+  workgroupCountFor,
+} from './gpu-codec';
 import {
   LsbCodec,
   buildPlan,
@@ -44,29 +57,8 @@ import {
   type LsbOptions,
 } from './lsb';
 
-/** Bytes packed into one GPU word (`u32`). */
-export const BYTES_PER_WORD = 4;
 /** Bits in one GPU word — the alignment decode blocks are sized against. */
 const BITS_PER_WORD = BYTES_PER_WORD * BITS_PER_BYTE;
-/** Invocations per workgroup. */
-const WORKGROUP_SIZE = 64;
-
-/**
- * Which backend runs an encode or decode, as reported by a GPU codec's `backendFor`.
- * Named constants rather than bare strings (the same pattern as `Framing` /
- * `GpuMode`).
- *
- * Not to be confused with `GpuMode`, which is what the caller asks for. This is what
- * actually runs: under `GpuMode.AUTO` a codec still runs on the CPU when no device
- * was found, or when the carrier is outside the size range the GPU path handles.
- */
-export const CodecBackend = {
-  CPU: 'cpu',
-  GPU: 'gpu',
-} as const;
-
-/** One of the {@link CodecBackend} values. */
-export type CodecBackend = (typeof CodecBackend)[keyof typeof CodecBackend];
 
 /**
  * Default carrier-size threshold, in bytes, below which encode/decode stay on the
@@ -94,21 +86,6 @@ export const DEFAULT_MIN_GPU_BYTES = 256 * 1024;
 export function maxGpuCarrierBytes(device: GPUDevice): number {
   const u32BitBound = Math.floor(0xffffffff / BITS_PER_BYTE);
   return Math.min(u32BitBound, device.limits.maxStorageBufferBindingSize);
-}
-
-/**
- * Thrown when the GPU backend fails to run an encode or decode — the device rejects
- * the shader, a buffer, or the compute pass. Part of the {@link StegoError} hierarchy
- * so callers can catch it distinctly rather than as a bare `Error`; the message
- * carries the underlying GPU error. A GPU failure surfaces here rather than silently
- * falling back to the CPU — automatic fallback happens only at device acquisition and
- * the size threshold, never partway through a call.
- */
-export class GpuBackendError extends StegoError {
-  constructor(message: string) {
-    super(message);
-    this.name = 'GpuBackendError';
-  }
 }
 
 /** Options for {@link createLsbCodec} / {@link GpuLsbCodec}. */
@@ -202,17 +179,6 @@ export function decodeBlockSizing(slotsPerPixel: number): BlockSizing {
 }
 
 /**
- * Copy `bytes` into a zero-padded `Uint32Array` so the GPU can view them as
- * `array<u32>`. WebGPU stores `u32` little-endian, so byte `k` lands in word
- * `k >> 2` at sub-byte `k & 3` — the shifts the kernels use.
- */
-export function packBytesToWords(bytes: Uint8Array | Uint8ClampedArray): Uint32Array {
-  const words = new Uint32Array(Math.ceil(bytes.length / BYTES_PER_WORD));
-  new Uint8Array(words.buffer).set(bytes);
-  return words;
-}
-
-/**
  * Flatten an {@link EmbedPlan} into `[channel0, plane0, channel1, plane1, ...]` for
  * upload as a small `array<u32>`. The kernels read slot `s`'s channel at `2*s` and
  * its bit-plane at `2*s + 1`.
@@ -224,46 +190,6 @@ export function flattenPlan(plan: EmbedPlan): Uint32Array {
     flat[2 * slot + 1] = plan.slotPlane[slot]!;
   }
   return flat;
-}
-
-/**
- * Copy the first `byteLength` bytes out of a mapped GPU buffer range.
- *
- * The copy is owned and exactly sized. Owned, because a mapped range stops being
- * readable once its buffer is unmapped. Exactly sized, because GPU buffers hold whole
- * 32-bit words: a 5-byte payload sits in 8, and the 3 extra bytes are real bits from
- * the carrier rather than padding, so they must not leak into the result.
- */
-export function copyMappedBytes(mapped: ArrayBuffer, byteLength: number): Uint8Array {
-  return new Uint8Array(mapped, 0, byteLength).slice();
-}
-
-/**
- * Read `byteLength` bytes back from a GPU storage buffer.
- *
- * TypeGPU's `read()` decodes a buffer into a plain array of numbers one element at a
- * time, which for a whole image costs far more than the transfer itself. Copying the
- * raw bytes into a mappable staging buffer and taking them out in one go avoids that.
- */
-async function readBytes(
-  device: GPUDevice,
-  buffer: GPUBuffer,
-  byteLength: number,
-): Promise<Uint8Array> {
-  const size = Math.ceil(byteLength / BYTES_PER_WORD) * BYTES_PER_WORD;
-  const staging = device.createBuffer({
-    size,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  try {
-    const encoder = device.createCommandEncoder();
-    encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
-    device.queue.submit([encoder.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
-    return copyMappedBytes(staging.getMappedRange(), byteLength);
-  } finally {
-    staging.destroy();
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,30 +244,6 @@ export function withByte(word: number, subIndex: number, byte: number): number {
   'use gpu';
   const shift = subIndex * gpuData.u32(BITS_PER_BYTE);
   return (word & ~(gpuData.u32(0xff) << shift)) | (byte << shift);
-}
-
-/**
- * How many workgroups to dispatch for `blockCount` blocks of work.
- *
- * WebGPU caps each dispatch dimension at `maxComputeWorkgroupsPerDimension`,
- * whose spec-mandated default is 65,535. One workgroup per
- * {@link WORKGROUP_SIZE} blocks would therefore break above ~4.2 million blocks
- * — for an RGBA carrier that is one block per pixel, so encoding anything larger
- * than 2048x2048 would be rejected outright, which is precisely the size range
- * the GPU path exists to serve.
- *
- * So the count is clamped here and the kernels grid-stride over the remainder:
- * each worker processes blocks `workerIndex`, `workerIndex + totalWorkerCount`,
- * `workerIndex + 2 * totalWorkerCount`, and so on. Worker count is then
- * independent of problem size and no carrier is too large.
- *
- * The limit is read from the device rather than hardcoded, so an adapter that
- * grants more than the default is actually used.
- */
-export function workgroupCountFor(device: GPUDevice, blockCount: number): number {
-  const requested = Math.ceil(blockCount / WORKGROUP_SIZE);
-  const permitted = device.limits.maxComputeWorkgroupsPerDimension;
-  return Math.max(1, Math.min(requested, permitted));
 }
 
 // ---------------------------------------------------------------------------
