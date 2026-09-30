@@ -12,6 +12,8 @@
 >
 > Companion: `gpu-kernels-explained.md` walks the kernel code itself in plain
 > English, using these same formulas.
+>
+> Terms used across the guides are defined in the [glossary](README.md#glossary).
 
 ## The mental model, confirmed
 
@@ -30,13 +32,8 @@ owns a disjoint block of **output** words. That is where race-freedom actually
 comes from, and it is also what guarantees the caller's image is never mutated:
 at the hardware level, the input is not writable.
 
-| buffer    | access         | contents                                     |
-| --------- | -------------- | -------------------------------------------- |
-| `carrier` | **read-only**  | the original image, packed into 32-bit words |
-| `stream`  | read-only      | the framed payload (header + payload bytes)  |
-| `plan`    | read-only      | the flattened slot table (see below)         |
-| `output`  | **read-write** | the result                                   |
-| `params`  | uniform        | the precomputed scalars                      |
+All five buffers are listed in
+[gpu-kernels-explained.md](gpu-kernels-explained.md#the-buffers-briefly).
 
 **2. The unit of work is a _block_, not always a single word,** because with RGB
 a pixel straddles word boundaries.

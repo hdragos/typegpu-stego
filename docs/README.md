@@ -12,6 +12,32 @@ them in this order.
 | [gpu-kernels-explained.md](gpu-kernels-explained.md) | **What does the code actually do?** A plain-English, line-by-line read of both compute kernels, with traces and a side-by-side comparison.                                                             |
 | [benchmarking.md](benchmarking.md)                   | **How do I run the benchmarks?** What the two benchmarks (speed and memory) measure and why, how to run them, how to compare a run against a baseline, and the headless Node + Dawn setup they run on. |
 
+## Glossary
+
+The guides share these terms. Where a term has a name in the code, it's in the last
+column.
+
+| term             | meaning                                                                                  | in the code                               |
+| ---------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------- |
+| carrier          | The image the payload is hidden in.                                                      | `carrierImage`                            |
+| payload          | The secret bytes.                                                                        | `Payload`                                 |
+| framing          | A short header in front of the payload that tells `decode` how long it is.               | `Framing`, `addFraming`                   |
+| stream           | The framing header plus the payload: the bytes that actually get embedded.               | `stream`                                  |
+| bit-plane        | One bit position in a channel's byte. Plane 0 is the least significant bit.              | `plane`                                   |
+| slot             | One place a payload bit can go: a channel, and a bit-plane in it.                        | `slotsPerPixel`                           |
+| plan             | The slots of one pixel, in order. Every pixel uses the same plan.                        | `EmbedPlan`, `flattenPlan`                |
+| kernel           | A function that runs on the GPU. Also called a shader.                                   | —                                         |
+| embed, extract   | The two kernels. `encode` runs the embed kernel, and `decode` runs the extract kernel.   | `encodeKernel`, `decodeKernel`            |
+| worker           | One run of a kernel. WebGPU calls it an invocation.                                      | its index is `input.gid.x`                |
+| workgroup        | A fixed-size batch of workers, launched together. Ours hold 64.                          | `WORKGROUP_SIZE`                          |
+| dispatch         | One launch of a kernel, over a number of workgroups.                                     | `dispatchWorkgroups`, `workgroupCountFor` |
+| lane             | A hardware thread. Lanes run in small groups that execute the same instruction together. | —                                         |
+| buffer           | A block of GPU memory.                                                                   | `createBuffer`                            |
+| word             | 32 bits (4 bytes). Our kernels read and write buffers a word at a time.                  | `u32`, `BYTES_PER_WORD`                   |
+| block            | A run of words that exactly one worker writes, sized so that words and pixels line up.   | `blockSizing`, `decodeBlockSizing`        |
+| upload, readback | Copying data to the GPU, and copying results back.                                       | `readBytes` for readback                  |
+| staging buffer   | A buffer JavaScript is allowed to read. Results are copied into it for readback.         | `readBytes`                               |
+
 ## Verifying the GPU path
 
 The unit tests run without a GPU, so they can prove the kernels _compile_ but not

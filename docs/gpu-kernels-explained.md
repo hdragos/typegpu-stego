@@ -11,6 +11,8 @@
 >
 > Snippets below use the real identifiers but elide the `gpuData.u32(...)` casts
 > that appear in the source, which exist only to keep every value unsigned.
+>
+> Terms used across the guides are defined in the [glossary](README.md#glossary).
 
 ## The buffers, briefly
 
@@ -146,16 +148,12 @@ other seven alone.
 output[globalWordIndex] = withByte(output[globalWordIndex], localByteIndex & 3, byte);
 ```
 
-## Worked trace — RGBA, masks `[1, 2, 3]`, block 2
+## A worked example
 
-`slotsPerPixel = 4`, `plan = [0,0, 1,1, 2,0, 2,1]`. Block 2 is pixel 2, word 2.
-
-| channel | localByteIndex | byte | slots that match                | streamBitIndex -> plane              |
-| ------- | -------------- | ---- | ------------------------------- | ------------------------------------ |
-| 0 (R)   | 0              | R2   | slot 0                          | bit 8 -> plane 0                     |
-| 1 (G)   | 1              | G2   | slot 1                          | bit 9 -> plane 1                     |
-| 2 (B)   | 2              | B2   | slots 2 **and** 3               | bit 10 -> plane 0, bit 11 -> plane 1 |
-| —       | —              | A2   | loop ended at 2 — never touched | —                                    |
+Worked example 1 in [gpu-bit-mapping.md](gpu-bit-mapping.md) applies this walk to
+one block, step by step: RGBA, masks `[1, 2, 3]`, block 2. In short, that block's R
+and G bytes take stream bits 8 and 9, its B byte takes bits 10 and 11, and its alpha
+byte is never touched.
 
 ## Two subtleties
 

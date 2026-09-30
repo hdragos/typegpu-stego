@@ -7,6 +7,8 @@
 > ([gpu-kernels-explained.md](gpu-kernels-explained.md)). This one covers what
 > happens _around_ it: which buffers exist, every copy between CPU and GPU memory,
 > how much memory a call takes, and when that memory is freed.
+>
+> Terms used across the guides are defined in the [glossary](README.md#glossary).
 
 ## The GPU can't see your variables
 
@@ -63,7 +65,7 @@ For a 2048x2048 RGBA image each one is 16 MiB, so a call peaks at about 96 MiB.
 Where the GPU side physically lives depends on the hardware. On Apple Silicon the
 CPU and GPU share the same RAM, but WebGPU still makes you copy through buffers.
 On a discrete card, such as an RTX, the GPU buffers live in the card's own memory,
-and the upload and the read-back cross the PCIe connection between the CPU and
+and the upload and the readback cross the PCIe connection between the CPU and
 the card.
 
 ## When the memory is freed
@@ -82,11 +84,11 @@ Decode makes the same round trip, with two differences:
   `readPayloadExtent` reads and checks it without the GPU, and learns how long the
   payload is.
 - **Only the payload comes back.** The output and staging buffers are sized to the
-  payload, not to the image, so the read-back is much smaller.
+  payload, not to the image, so the readback is much smaller.
 
 ## Inside the kernel
 
-What happens between the upload and the read-back is covered in the other guides:
+What happens between the upload and the readback is covered in the other guides:
 
 - how the image is split between workers:
   [gpu-parallelization.md](gpu-parallelization.md)
