@@ -6,9 +6,9 @@
 > arithmetic**: given one worker's index, exactly which payload bits land in
 > which carrier bytes, and why every formula avoids division.
 >
-> Every name below is the **actual identifier used in `src/lsb-gpu.ts`**, so the
-> formulas can be read straight against the code. (Shared GPU constants such as
-> `BYTES_PER_WORD` are defined in `src/gpu-codec.ts`.)
+> Names in code formatting are the **actual identifiers in `src/lsb-gpu.ts`**, so
+> the formulas can be read straight against the code. Shared GPU constants, such
+> as `BYTES_PER_WORD`, are defined in `src/gpu-codec.ts`.
 >
 > Companion: `gpu-kernels-explained.md` walks the kernel code itself in plain
 > English, using these same formulas.
@@ -76,8 +76,9 @@ hardware; it never changes to match the pixel format.
 **`wordsPerBlock` / `pixelsPerBlock`** — the size of one worker's block, in words
 and in pixels. Computed on the host.
 
-**`blockIndex`** — the worker's own index (`input.gid.x`). The single input that
-distinguishes one worker from another.
+**`blockIndex`** — which block a worker is on. It starts at the worker's own index
+(`input.gid.x`) and, on each pass of the grid-stride loop, advances by the total
+number of workers (see `gpu-parallelization.md`).
 
 **`totalBits`** — how many bits the framed stream actually contains. Any slot
 whose bit index reaches this is past the payload and keeps its carrier bit.
@@ -99,16 +100,16 @@ kernel runs it **backward**:
 
 ```
 FORWARD  (CPU, sequential)
-    streamBitIndex  ->  pixel = floor(streamBitIndex / slotsPerPixel)
-                        slot  = streamBitIndex mod slotsPerPixel
+    streamBitIndex  ->  globalPixelIndex = floor(streamBitIndex / slotsPerPixel)
+                        slot             = streamBitIndex mod slotsPerPixel
 
 INVERSE  (GPU, parallel)
-    pixel, slot ->  streamBitIndex = pixel * slotsPerPixel + slot
+    globalPixelIndex, slot  ->  streamBitIndex = globalPixelIndex * slotsPerPixel + slot
 ```
 
 They are exact inverses: if `streamBitIndex = globalPixelIndex * slotsPerPixel + slot` with
-`0 <= slot < slotsPerPixel`, then dividing recovers exactly that `pixel` and
-that `slot`.
+`0 <= slot < slotsPerPixel`, then dividing recovers exactly that `globalPixelIndex`
+and that `slot`.
 
 **Note what the inverse costs: one multiply and one add. No division.** That is
 why the GPU version is exact. The forward direction needs a division, and
@@ -136,7 +137,7 @@ CARRIER SIDE — where bits are stored
                    |      |      |          |    |      |      |
   streamBitIndex:  0      1      2          |    3      4      5
 
-                  streamBitIndex = pixel * slotsPerPixel + slot
+                  streamBitIndex = globalPixelIndex * slotsPerPixel + slot
                   pixel 1, slot 0  ->  1 * 3 + 0  =  3   (matches above)
 
 
@@ -152,8 +153,8 @@ STREAM SIDE — where those bits come from
 
 Two things to read off this. First, alpha has **no slot** — the channel loop
 stops before it, so byte 3 is copied through untouched. Second, the stream is
-consumed most-significant-bit-first within each byte, which is why extracting a
-bit uses `7 - bitWithinByte` rather than `bitWithinByte`.
+consumed most-significant-bit-first within each byte, which is why `bitOfByte`
+shifts by `7 - bitFromMsb` rather than by `bitFromMsb`.
 
 Here is what that does to real bits, for an example pixel 0. A real stream starts
 with the FULL header, whose first byte is the `S` of the `ST` marker, `0x53`. Its
@@ -230,7 +231,6 @@ bit-planes the channel masks select — so **it varies with the masks**:
 ```
 blockFirstWordIndex  = blockIndex * wordsPerBlock
 blockFirstPixelIndex = blockIndex * pixelsPerBlock
-firstByte  = blockFirstWordIndex * BYTES_PER_WORD
 ```
 
 ### For each `localPixelIndex` in the block, and each embeddable `channel`
@@ -239,17 +239,17 @@ firstByte  = blockFirstWordIndex * BYTES_PER_WORD
 `0 .. EMBEDDABLE_CHANNELS - 1`, so alpha is simply never reached.
 
 ```
-localByteIndex  = localPixelIndex * carrierChannels + channel
-globalByteIndex = firstByte + localByteIndex
-globalWordIndex  = blockFirstWordIndex + (localByteIndex >> 2)      // divide by 4,  exact shift
-subByteIndex    = localByteIndex & 3                     // modulo 4,     exact mask
-pixel      = blockFirstPixelIndex + localPixelIndex
+localByteIndex   = localPixelIndex * carrierChannels + channel
+globalByteIndex  = blockFirstWordIndex * BYTES_PER_WORD + localByteIndex
+globalWordIndex  = blockFirstWordIndex + (localByteIndex >> 2)   // divide by 4, exact shift
+subByteIndex     = localByteIndex & 3                            // modulo 4, exact mask
+globalPixelIndex = blockFirstPixelIndex + localPixelIndex
 ```
 
 ### For each `slot` whose channel matches
 
 ```
-streamBitIndex = pixel * slotsPerPixel + slot          // the inverse formula
+streamBitIndex = globalPixelIndex * slotsPerPixel + slot   // the inverse formula
 if streamBitIndex >= totalBits:  skip — past the payload, keep the carrier bit
 plane = plan[2 * slot + 1]
 ```
@@ -257,17 +257,20 @@ plane = plan[2 * slot + 1]
 ### Fetching the payload bit (every step a power of two, so all exact)
 
 ```
-streamByteIndex = streamBitIndex >> 3                  // divide by 8
-bitWithinByte   = streamBitIndex & 7                   // modulo 8
-streamWord      = stream[streamByteIndex >> 2]         // divide by 4
-streamByte      = (streamWord >> ((streamByteIndex & 3) * 8)) & 0xFF
-bit             = (streamByte >> (7 - bitWithinByte)) & 1
+streamByteIndex = streamBitIndex >> 3                        // divide by 8: which payload byte
+streamByte      = byteOfWord(stream[streamByteIndex >> 2],   // divide by 4: which word
+                             streamByteIndex & 3)            // modulo 4: which byte in it
+bit             = bitOfByte(streamByte, streamBitIndex & 7)  // modulo 8: which bit, top first
 ```
+
+`byteOfWord` and `bitOfByte` are small shift-and-mask helpers the kernels share: the
+first picks one byte out of a word, the second one bit out of a byte, counting from
+the most significant bit.
 
 ### Writing it back
 
 Clear the target plane first, then OR the bit in — OR alone can only ever turn a
-bit on, never off.
+bit on, never off. These two lines are the bodies of `setBitPlane` and `withByte`.
 
 ```
 byte = (byte & ~(1 << plane) & 0xFF) | (bit << plane)
@@ -280,10 +283,10 @@ word = (word & ~(0xFF << (subByteIndex * 8))) | (byte << (subByteIndex * 8))
 word and one pixel. Masks `[1, 2, 3]` give four slots — R/bit0, G/bit1, B/bit0,
 B/bit1 — so `slotsPerPixel = 4`.
 
-Worker **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
+The worker on **`blockIndex = 2`** owns word 2, pixel 2, bytes 8-11:
 
 ```
-blockFirstWordIndex = 2 * 1 = 2      blockFirstPixelIndex = 2 * 1 = 2      firstByte = 8
+blockFirstWordIndex = 2 * 1 = 2      blockFirstPixelIndex = 2 * 1 = 2
 
 localPixelIndex = 0, channel = 0 (R):
     localByteIndex = 0*4 + 0 = 0      globalByteIndex = 8       globalWordIndex 2, subByteIndex 0
@@ -318,8 +321,8 @@ with no shared counter and no dependency on any other worker.
 
 ## Worked example 2 — RGB, and why blocks exist
 
-`carrierChannels = 3`, so `wordsPerBlock = 3` and `pixelsPerBlock = 4`. Worker
-**`blockIndex = 0`** owns words 0-2, bytes 0-11, pixels 0-3:
+`carrierChannels = 3`, so `wordsPerBlock = 3` and `pixelsPerBlock = 4`. The worker
+on **`blockIndex = 0`** owns words 0-2, bytes 0-11, pixels 0-3:
 
 ```
 localPixelIndex  channel  localByteIndex   ->  globalWordIndex, subByteIndex      pixel
@@ -380,8 +383,8 @@ Both formats are the same interleaved byte array; only the stride differs.
 | `carrierChannels` | 3                            | 4                                 |
 | bytes             | `width * height * 3`         | `width * height * 4`              |
 | block             | 3 words / 4 pixels           | 1 word / 1 pixel                  |
-| workers launched  | approx. `width * height / 4` | `width * height`                  |
-| work per worker   | 4 pixels                     | 1 pixel                           |
+| blocks            | approx. `width * height / 4` | `width * height`                  |
+| work per block    | 4 pixels                     | 1 pixel                           |
 | alpha             | does not exist               | copied through inside whole words |
 | padding           | up to 3 bytes                | never (always word-aligned)       |
 | **capacity**      | **identical**                | **identical**                     |
@@ -417,16 +420,17 @@ recomputing `streamBitIndex` each time, because each output byte needs 8
 consecutive slots.
 
 ```
-pixel = startPixel + blockIndex * pixelsPerBlock
-slot             = params.startSlot                                  <- both supplied by the host
+globalPixelIndex = startPixel + blockIndex * pixelsPerBlock   <- startPixel and startSlot
+slot             = startSlot                                     come from the host
 
 for each output bit:
-    channel   = plan[2 * slot]
-    plane     = plan[2 * slot + 1]
-    carrierByteIndex = pixel * carrierChannels + channel
-    bit       = (carrierByte >> plane) & 1
-    slot = slot + 1
-    if slot == slotsPerPixel:  slot = 0;  pixel = pixel + 1
+    channel          = plan[2 * slot]
+    plane            = plan[2 * slot + 1]
+    carrierByteIndex = globalPixelIndex * carrierChannels + channel
+    carrierByte      = byteOfWord(carrier[carrierByteIndex >> 2], carrierByteIndex & 3)
+    bit              = (carrierByte >> plane) & 1
+    slot             = slot + 1
+    if slot == slotsPerPixel:  slot = 0;  globalPixelIndex = globalPixelIndex + 1
 ```
 
 The host computes `startPixel = floor(startByte * 8 / slotsPerPixel)` **once, in

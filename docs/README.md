@@ -14,14 +14,19 @@ them in this order.
 
 ## Verifying the GPU path
 
-Node has no WebGPU, so the unit tests can prove the kernels _compile_ but not
-that they _compute_. `verify/` is a browser harness that runs the real dispatch
-and compares it against the CPU codec byte for byte:
+The unit tests run without a GPU, so they can prove the kernels _compile_ but not
+that they _compute_ the right bytes. Two checks run the real kernels and compare the
+output with the CPU codec byte for byte:
 
-```bash
-pnpm build && npx vite --port 5178 --strictPort
-```
+- **In Node:** `pnpm verify:node` runs headless on the machine's GPU, through Dawn.
+  See [Check correctness first](benchmarking.md#check-correctness-first).
+- **In a browser:** `verify/` is a page that does the same in a real browser. Run
 
-then open `http://localhost:5178/verify/index.html`. It imports `dist/`, so it
-also confirms the tsup plugin baked the kernel metadata into the published
-artifact correctly.
+  ```bash
+  pnpm build && npx vite --port 5178 --strictPort
+  ```
+
+  then open `http://localhost:5178/verify/index.html`.
+
+Both import `dist/`, so they also confirm that the tsup plugin baked the kernel
+metadata into the published artifact correctly.

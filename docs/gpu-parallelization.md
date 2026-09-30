@@ -181,7 +181,7 @@ pixel 0:
 ```
 byte 0 = R0:  global offset 0 -> pixel 0, channel 0 (R) -> embeddable
               R's slot is slot 0 -> payload-bit index = pixel*3 + 0 = 0
-              if 0 < totalStreamBits:  set plane 0 of R0 = streamBit(0)
+              if 0 < totalBits:  set plane 0 of R0 = streamBit(0)
 byte 1 = G0:  offset 1 -> pixel 0, channel 1 (G) -> slot 1 -> bit index 1
               set plane 0 of G0 = streamBit(1)
 byte 2 = B0:  offset 2 -> pixel 0, channel 2 (B) -> slot 2 -> bit index 2
@@ -194,7 +194,7 @@ reassemble the 4 (maybe-modified) bytes into one u32 -> write output word 0
 `embed_word(0)` figured out _exactly_ which payload bits touch its bytes **from
 the number 0 alone** — no shared counter, no dependency on any other task.
 `embed_word(1)` does the identical reasoning for word 1, `embed_word(250000)`
-for word 250000, all at once. Any byte whose bit index is `>= totalStreamBits`
+for word 250000, all at once. Any byte whose bit index is `>= totalBits`
 (past the payload), and every alpha byte, is simply copied through — that's how
 the untouched remainder of the image survives.
 
@@ -312,9 +312,7 @@ word still has exactly one writer. The partition simply happens by remainder now
 instead of by identity.
 
 Two incidental benefits: fewer, longer-lived workers mean less launch overhead, and
-each worker doing more work amortises the fixed per-dispatch cost — which is the
-right direction, since the host-side upload and readback currently dominate this
-path.
+each worker doing more work spreads the fixed per-dispatch cost over more blocks.
 
 ## Is extraction parallel too?
 
@@ -426,10 +424,11 @@ Adjacent extract tasks read carrier words **32 apart**
 adjacent words. Strided reads coalesce worse than contiguous ones, so extraction
 should be expected to be the more memory-bound of the two.
 
-That is an expectation, not a measurement — at the time of writing no dispatch
-has run on real hardware. If a benchmark later shows extraction lagging, this
-stride is the first place to look, and the fix would be restructuring so that
-consecutive tasks handle consecutive pixels rather than consecutive output words.
+That is still an expectation rather than a measurement: the benchmark times whole
+calls, not the kernel on its own, so it can't isolate this effect. If extraction
+ever lags, this stride is the first place to look, and the fix would be
+restructuring so that consecutive tasks handle consecutive pixels rather than
+consecutive output words.
 
 ## Recap in one breath
 
