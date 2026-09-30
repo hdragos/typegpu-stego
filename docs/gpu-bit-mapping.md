@@ -7,7 +7,8 @@
 > which carrier bytes, and why every formula avoids division.
 >
 > Every name below is the **actual identifier used in `src/lsb-gpu.ts`**, so the
-> formulas can be read straight against the code.
+> formulas can be read straight against the code. (Shared GPU constants such as
+> `BYTES_PER_WORD` are defined in `src/gpu-codec.ts`.)
 >
 > Companion: `gpu-kernels-explained.md` walks the kernel code itself in plain
 > English, using these same formulas.
@@ -153,6 +154,16 @@ Two things to read off this. First, alpha has **no slot** — the channel loop
 stops before it, so byte 3 is copied through untouched. Second, the stream is
 consumed most-significant-bit-first within each byte, which is why extracting a
 bit uses `7 - bitWithinByte` rather than `bitWithinByte`.
+
+Here is what that does to real bits, for an example pixel 0. A real stream starts
+with the FULL header, whose first byte is the `S` of the `ST` marker, `0x53`. Its
+first three bits, 0, 1 and 0, go into the lowest bit of R0, G0 and B0:
+
+![One RGBA pixel before and after encoding](images/gpu-pixel-bits.svg)
+
+Red's lowest bit changes from 1 to 0 and green's from 0 to 1. Blue's is already
+0, so it stays, and alpha is never visited. No channel moves by more than 1 out
+of 255.
 
 For RGB the carrier ruler shifts, because a pixel is 3 bytes while a word is
 still 4:

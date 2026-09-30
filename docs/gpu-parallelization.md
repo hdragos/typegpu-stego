@@ -112,6 +112,9 @@ dominates and the **CPU wins outright**. That's the entire justification for our
 size threshold: only take the GPU path when the image is big enough that the
 parallel work outweighs the pipe toll.
 
+The buffers and copies behind that pipe, and how much memory one call takes, are
+drawn out in [gpu-memory.md](gpu-memory.md).
+
 ## Now our actual problem, in this model
 
 The task function each worker runs, in Celery-pseudocode:
@@ -273,6 +276,11 @@ worker 0:  blocks 0 -> 3 -> 6 -> 9
 worker 1:  blocks 1 -> 4 -> 7
 worker 2:  blocks 2 -> 5 -> 8
 ```
+
+Drawn out, with worker 1's share highlighted and the passes of the loop
+bracketed:
+
+![Grid-stride: ten blocks shared by three workers](images/gpu-grid-stride.svg)
 
 ### Why stride, and not contiguous chunks
 
