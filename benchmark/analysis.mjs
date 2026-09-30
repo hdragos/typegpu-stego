@@ -2,7 +2,7 @@
 // starts to win, and judging a run against a baseline. Pure functions that never
 // touch the GPU, so each rule can be checked on its own.
 
-import { Backend } from '../dist/index.js';
+import { CodecBackend } from '../dist/index.js';
 
 // ---------------------------------------------------------------------------
 // Summaries
@@ -26,7 +26,7 @@ export function summarise(samples) {
 
 /** How many times faster the GPU ran than the CPU in one result; below 1, slower. */
 export function speedup(result) {
-  return result.speed[Backend.CPU].median / result.speed[Backend.GPU].median;
+  return result.speed[CodecBackend.CPU].median / result.speed[CodecBackend.GPU].median;
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +132,7 @@ function judge(before, after) {
  */
 function compareResult(baselineResult, currentResult) {
   const judgements = [];
-  for (const backend of Object.values(Backend)) {
+  for (const backend of Object.values(CodecBackend)) {
     const summaries = {
       [Metric.SPEED]: [baselineResult.speed[backend], currentResult.speed[backend]],
       [Metric.MEMORY]: [

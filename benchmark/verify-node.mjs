@@ -5,7 +5,7 @@
 
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 import { makeCarrierImage, equalBytes } from './fixtures.mjs';
-import { createLsbCodec, LsbCodec, Backend } from '../dist/index.js';
+import { createLsbCodec, LsbCodec, CodecBackend } from '../dist/index.js';
 
 const payload = new Uint8Array([0x53, 0x74, 0x65, 0x67, 0x6f, 0x21]); // "Stego!"
 const CASES = [
@@ -29,7 +29,7 @@ for (const [name, width, height, channels] of CASES) {
   const roundTrips = equalBytes(await gpu.decode(encoded), payload);
   // A fallback would pass both byte checks trivially, since the "GPU" output would be
   // the CPU's own. So a case only counts if it really ran on the GPU.
-  const ok = backend === Backend.GPU && matchesCpu && roundTrips;
+  const ok = backend === CodecBackend.GPU && matchesCpu && roundTrips;
   console.log(
     `  ${ok ? 'PASS' : 'FAIL'}  ${name}  (backend=${backend}, encode==CPU=${matchesCpu}, round-trip=${roundTrips})`,
   );

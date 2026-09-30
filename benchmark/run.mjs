@@ -11,7 +11,7 @@
 
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { createLsbCodec, LsbCodec, Backend } from '../dist/index.js';
+import { createLsbCodec, LsbCodec, CodecBackend } from '../dist/index.js';
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 import { buildCases, Operation, Profile } from './cases.mjs';
 import { makeCarrierImage, makePayload, equalBytes } from './fixtures.mjs';
@@ -85,7 +85,7 @@ async function prepareCase(testCase, device) {
 
   // A codec that fell back hands back the CPU's own bytes, so the byte check below
   // could never catch it, and its numbers would be reported as the GPU's.
-  if (gpuCodec.backendFor(carrierImage) !== Backend.GPU) {
+  if (gpuCodec.backendFor(carrierImage) !== CodecBackend.GPU) {
     return { failure: FailureReason.FELL_BACK_TO_CPU };
   }
 
@@ -101,8 +101,8 @@ async function prepareCase(testCase, device) {
         payloadBytes: payload.length,
         failure,
         calls: {
-          [Backend.CPU]: () => cpuCodec.encode(carrierImage, payload),
-          [Backend.GPU]: () => gpuCodec.encode(carrierImage, payload),
+          [CodecBackend.CPU]: () => cpuCodec.encode(carrierImage, payload),
+          [CodecBackend.GPU]: () => gpuCodec.encode(carrierImage, payload),
         },
       };
     }
@@ -120,8 +120,8 @@ async function prepareCase(testCase, device) {
         payloadBytes: payload.length,
         failure,
         calls: {
-          [Backend.CPU]: () => cpuCodec.decode(encoded),
-          [Backend.GPU]: () => gpuCodec.decode(encoded),
+          [CodecBackend.CPU]: () => cpuCodec.decode(encoded),
+          [CodecBackend.GPU]: () => gpuCodec.decode(encoded),
         },
       };
     }
@@ -166,15 +166,15 @@ async function main() {
       payloadBytes: prepared.payloadBytes,
       speed: await measureSpeed(prepared.calls),
       memory: {
-        [Backend.CPU]: await measureMemory(prepared.calls[Backend.CPU]),
-        [Backend.GPU]: await measureMemory(prepared.calls[Backend.GPU]),
+        [CodecBackend.CPU]: await measureMemory(prepared.calls[CodecBackend.CPU]),
+        [CodecBackend.GPU]: await measureMemory(prepared.calls[CodecBackend.GPU]),
       },
     };
     results.push(result);
 
     console.log(
-      `  ${result.id.padEnd(38)} cpu ${result.speed[Backend.CPU].median.toFixed(2)}ms  ` +
-        `gpu ${result.speed[Backend.GPU].median.toFixed(2)}ms  ${speedup(result).toFixed(2)}x`,
+      `  ${result.id.padEnd(38)} cpu ${result.speed[CodecBackend.CPU].median.toFixed(2)}ms  ` +
+        `gpu ${result.speed[CodecBackend.GPU].median.toFixed(2)}ms  ${speedup(result).toFixed(2)}x`,
     );
   }
 

@@ -1,27 +1,22 @@
 import { describe, it, expect } from 'vitest';
 import tgpu from 'typegpu';
 import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-buffer';
-import { CapacityExceededError, StegoError } from './codec';
+import { CapacityExceededError } from './codec';
 import { GpuMode } from './gpu';
+import { BYTES_PER_WORD, CodecBackend, packBytesToWords } from './gpu-codec';
 import { LsbCodec, buildPlan } from './lsb';
 import {
   createLsbCodec,
   GpuLsbCodec,
-  Backend,
   blockSizing,
   decodeBlockSizing,
-  packBytesToWords,
   flattenPlan,
-  copyMappedBytes,
   byteOfWord,
   bitOfByte,
   setBitPlane,
   withByte,
   kernels,
-  workgroupCountFor,
   maxGpuCarrierBytes,
-  GpuDispatchError,
-  BYTES_PER_WORD,
 } from './lsb-gpu';
 
 /** A deterministic, non-uniform test image so bit changes are observable. */
@@ -60,25 +55,25 @@ describe('createLsbCodec', () => {
 describe('backend selection', () => {
   it('uses the CPU when there is no device, whatever the size', () => {
     const codec = new GpuLsbCodec({}, null);
-    expect(codec.backendFor(makeImage(512, 512, 4))).toBe(Backend.CPU);
+    expect(codec.backendFor(makeImage(512, 512, 4))).toBe(CodecBackend.CPU);
   });
 
   it('uses the CPU below the size threshold even with a device', () => {
     const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
-    expect(codec.backendFor(makeImage(8, 8, 4))).toBe(Backend.CPU); // 256 bytes
+    expect(codec.backendFor(makeImage(8, 8, 4))).toBe(CodecBackend.CPU); // 256 bytes
   });
 
   it('selects the GPU at or above the threshold when a device is present', () => {
     const codec = new GpuLsbCodec({ minGpuBytes: 1024 }, fakeDevice);
-    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // exactly 1024
-    expect(codec.backendFor(makeImage(32, 32, 4))).toBe(Backend.GPU);
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(CodecBackend.GPU); // exactly 1024
+    expect(codec.backendFor(makeImage(32, 32, 4))).toBe(CodecBackend.GPU);
   });
 
   it('falls back to the CPU when the carrier exceeds the device storage limit', () => {
     // A 4 KiB storage limit is smaller than a 64x64 RGBA image (16 KiB).
     const codec = new GpuLsbCodec({ minGpuBytes: 0 }, deviceWithStorageLimit(4096));
-    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(Backend.GPU); // 1024 B, fits
-    expect(codec.backendFor(makeImage(64, 64, 4))).toBe(Backend.CPU); // 16 KiB, over the limit
+    expect(codec.backendFor(makeImage(16, 16, 4))).toBe(CodecBackend.GPU); // 1024 B, fits
+    expect(codec.backendFor(makeImage(64, 64, 4))).toBe(CodecBackend.CPU); // 16 KiB, over the limit
   });
 });
 
@@ -194,96 +189,10 @@ describe('maxGpuCarrierBytes', () => {
   });
 });
 
-describe('dispatch sizing', () => {
-  // WebGPU caps each dispatch dimension; the spec default is 65,535. The kernels
-  // grid-stride, so the workgroup count is clamped rather than scaled with the
-  // problem — without this, encoding an RGBA carrier larger than 2048x2048 is
-  // rejected outright, which is the size range the GPU path exists for.
-  const deviceWithLimit = (maxComputeWorkgroupsPerDimension: number) =>
-    ({ limits: { maxComputeWorkgroupsPerDimension } }) as unknown as GPUDevice;
-  const defaultDevice = deviceWithLimit(65535);
-
-  it('uses one workgroup per WORKGROUP_SIZE blocks when under the limit', () => {
-    expect(workgroupCountFor(defaultDevice, 1)).toBe(1);
-    expect(workgroupCountFor(defaultDevice, 64)).toBe(1);
-    expect(workgroupCountFor(defaultDevice, 65)).toBe(2);
-    expect(workgroupCountFor(defaultDevice, 4096)).toBe(64);
-  });
-
-  it('clamps at, below and above the device limit', () => {
-    const atLimit = 65535 * 64;
-    expect(workgroupCountFor(defaultDevice, atLimit - 64)).toBe(65534);
-    expect(workgroupCountFor(defaultDevice, atLimit)).toBe(65535);
-    expect(workgroupCountFor(defaultDevice, atLimit + 1)).toBe(65535);
-    expect(workgroupCountFor(defaultDevice, atLimit * 1000)).toBe(65535);
-  });
-
-  it('never dispatches zero workgroups', () => {
-    expect(workgroupCountFor(defaultDevice, 0)).toBe(1);
-  });
-
-  it('honours an adapter that grants more than the default', () => {
-    expect(workgroupCountFor(deviceWithLimit(2147483647), 65535 * 64 + 1)).toBe(65536);
-  });
-
-  it('regression: carriers that overflowed the ungrided dispatch now clamp', () => {
-    // RGBA is one block per pixel, so blockCount is the pixel count.
-    const rgbaBlocks = (side: number) => side * side;
-    expect(workgroupCountFor(defaultDevice, rgbaBlocks(512))).toBe(4096); // was fine
-    expect(workgroupCountFor(defaultDevice, rgbaBlocks(2048))).toBe(65535); // was 65,536 -> rejected
-    expect(workgroupCountFor(defaultDevice, 3840 * 2160)).toBe(65535); // 4K: was 129,600 -> rejected
-  });
-});
-
 describe('packing helpers', () => {
-  it('pads up to a whole number of words', () => {
-    expect(packBytesToWords(new Uint8Array(0)).length).toBe(0);
-    expect(packBytesToWords(new Uint8Array(1)).length).toBe(1);
-    expect(packBytesToWords(new Uint8Array(4)).length).toBe(1);
-    expect(packBytesToWords(new Uint8Array(5)).length).toBe(2);
-  });
-
-  it('packs little-endian and zero-pads the tail', () => {
-    const words = packBytesToWords(new Uint8Array([1, 2, 3, 4, 5]));
-    expect(words[0]).toBe(0x04030201);
-    expect(words[1]).toBe(0x00000005);
-  });
-
   it('flattenPlan interleaves channel and bit-plane per slot', () => {
     // masks [1, 2, 3] -> slots R/bit0, G/bit1, B/bit0, B/bit1
     expect(Array.from(flattenPlan(buildPlan([1, 2, 3])))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
-  });
-});
-
-describe('copyMappedBytes (GPU readback)', () => {
-  // What a staging buffer maps: whole little-endian words.
-  const mappedWords = (words: number[]) => Uint32Array.from(words).buffer;
-
-  it('returns exactly byteLength bytes, dropping the rest of the last word', () => {
-    // 5 payload bytes span 2 words; the last word's 3 extra bytes hold real values,
-    // to prove they are dropped rather than just zeroed.
-    // Little-endian: [1,2,3,4] -> 0x04030201, [5,6,7,8] -> 0x08070605.
-    const bytes = copyMappedBytes(mappedWords([0x04030201, 0x08070605]), 5);
-    expect(Array.from(bytes)).toEqual([1, 2, 3, 4, 5]);
-    expect(bytes.length).toBe(5);
-    expect(bytes.buffer.byteLength).toBe(5); // exact, not the padded 8
-    expect(bytes.byteOffset).toBe(0);
-  });
-
-  it('is exactly sized for every remainder mod 4', () => {
-    for (let byteLength = 1; byteLength <= 12; byteLength++) {
-      const words = Array.from({ length: Math.ceil(byteLength / 4) }, (_, i) => i + 1);
-      const bytes = copyMappedBytes(mappedWords(words), byteLength);
-      expect(bytes.length).toBe(byteLength);
-      expect(bytes.buffer.byteLength).toBe(byteLength);
-    }
-  });
-
-  it('owns its bytes, so they survive the mapped range going away', () => {
-    const mapped = mappedWords([0x04030201]);
-    const bytes = copyMappedBytes(mapped, 4);
-    new Uint8Array(mapped).fill(0); // what unmapping does to the source, in effect
-    expect(Array.from(bytes)).toEqual([1, 2, 3, 4]);
   });
 });
 
@@ -391,7 +300,7 @@ describe('kernels compile to WGSL', () => {
   });
 });
 
-describe('option validation and error types', () => {
+describe('option validation', () => {
   it('rejects a negative or non-finite minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: -1 }, null)).toThrow(RangeError);
     expect(() => new GpuLsbCodec({ minGpuBytes: NaN }, null)).toThrow(RangeError);
@@ -401,12 +310,5 @@ describe('option validation and error types', () => {
   it('accepts a valid minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
     expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
-  });
-
-  it('GpuDispatchError is part of the StegoError hierarchy', () => {
-    const error = new GpuDispatchError('boom');
-    expect(error).toBeInstanceOf(StegoError);
-    expect(error).toBeInstanceOf(Error);
-    expect(error.name).toBe('GpuDispatchError');
   });
 });

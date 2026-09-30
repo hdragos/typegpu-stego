@@ -4,7 +4,7 @@
 import {
   createLsbCodec,
   LsbCodec,
-  Backend,
+  CodecBackend,
   createPixelBuffer,
   Framing,
   type PixelBuffer,
@@ -99,7 +99,7 @@ async function main() {
     const cpu = new LsbCodec(opts);
     const gpuCodec = await createLsbCodec({ ...opts, minGpuBytes: 0 });
 
-    check('picks GPU backend', gpuCodec.backendFor(image) === Backend.GPU);
+    check('picks GPU backend', gpuCodec.backendFor(image) === CodecBackend.GPU);
 
     try {
       const gEnc = await gpuCodec.encode(image, payload);
