@@ -4,11 +4,54 @@ Isomorphic TypeScript steganography library — runs in the browser and on the s
 
 ## Status
 
-Early development — the LSB codec (CPU backend) is implemented; the GPU backends and PVD are next.
+Early development. LSB steganography works on the CPU and on the GPU, with automatic
+CPU fallback. PVD is next.
+
+## Quick start
+
+> The package isn't on npm yet. To try it, clone this repository, run
+> `pnpm install` and `pnpm build`, and import from `dist/index.js` instead of
+> `'typegpu-stego'`.
+
+```ts
+import { createLsbCodec, createPixelBuffer } from 'typegpu-stego';
+
+// The image as raw RGBA bytes. In a browser they come from a canvas; in Node,
+// from an image library such as sharp or pngjs.
+const image = context.getImageData(0, 0, canvas.width, canvas.height);
+const carrier = createPixelBuffer(image.data, image.width, image.height, 4);
+
+// Runs on the GPU when one is available and the image is large enough,
+// otherwise on the CPU. The output is the same either way.
+const codec = await createLsbCodec();
+
+const secret = new TextEncoder().encode('meet at noon');
+const stego = await codec.encode(carrier, secret); // a new image; carrier is unchanged
+const found = await codec.decode(stego);
+
+new TextDecoder().decode(found); // 'meet at noon'
+```
+
+Save the result in a lossless format such as PNG, because JPEG compression destroys
+the hidden bits. `codec.capacity(carrier)` tells you how many bytes an image can
+hold; a larger payload makes `encode` reject with `CapacityExceededError`. For a
+CPU-only codec with no async setup, use `new LsbCodec()`.
+
+### Options
+
+Pass these to `createLsbCodec`; `new LsbCodec` takes the first two. Decode with
+the same options you encoded with.
+
+| option         | default        | what it does                                                                                                                     |
+| -------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `channelMasks` | `[1, 1, 1]`    | Which bits of R, G and B carry data. Bit _i_ of a mask selects bit-plane _i_. More bits hold more data, but are easier to see.   |
+| `framing`      | `Framing.FULL` | The header in front of the payload. With `FULL`, `decode` can tell when an image holds nothing and throws `MalformedStegoError`. |
+| `gpu`          | `GpuMode.AUTO` | Where to run: `GpuMode.AUTO`, `GpuMode.CPU`, or a `GPUDevice` you provide. See [GPU acceleration](#gpu-acceleration).            |
+| `minGpuBytes`  | 256 KiB        | The smallest image, in bytes, sent to the GPU. Smaller images run faster on the CPU.                                             |
 
 ## Design
 
-- Operates on raw pixel buffers (`Uint8ClampedArray` + width/height), not image files — image decode/encode is left to the consumer. Lossless formats only (PNG/BMP); JPEG recompression destroys hidden data.
+- Operates on raw pixel buffers (a `Uint8ClampedArray` plus width, height and channel count), not image files — image decode/encode is left to the consumer. Lossless formats only (PNG/BMP); JPEG recompression destroys hidden data.
 - GPU acceleration is opportunistic and dependency-free, with automatic CPU fallback — see [GPU acceleration](#gpu-acceleration) below.
 
 ## GPU acceleration
@@ -19,13 +62,9 @@ finds and falls back to a pure-TypeScript CPU implementation when there is none.
 The exact same code runs in the browser and on the server — there is no
 environment branching.
 
-> Status: the detection utilities and the `GpuPreference` type below are
-> available now. The `gpu` option on codecs arrives with the GPU backends (the
-> current LSB codec is CPU-only).
-
 ### Choosing a device
 
-GPU-capable codecs accept a `gpu` preference of type `GpuPreference`:
+`createLsbCodec` takes a `gpu` option of type `GpuPreference`:
 
 | value          | behaviour                                                            |
 | -------------- | -------------------------------------------------------------------- |
@@ -61,8 +100,9 @@ where it isn't.
 ### Server (Node)
 
 Node has no built-in WebGPU. To use the GPU on a server you **opt in** by
-installing a WebGPU implementation yourself (for example a Dawn-based N-API
-package) — it is never a dependency of this library. Two ways to wire it up:
+installing a WebGPU implementation yourself (for example the `webgpu`
+package, a Node build of Chrome's Dawn, which this repository's own tooling uses in
+`benchmark/device.mjs`) — it is never a dependency of this library. Two ways to wire it up:
 
 1. **Inject a device** (recommended; works on any Node version and is cleaner for
    long-running / multi-tenant servers — no shared mutable global). Build a
@@ -86,11 +126,17 @@ package) — it is never a dependency of this library. Two ways to wire it up:
 Either way, this library's own dependency tree stays free of anything
 GPU-native (`@webgpu/types` is a dev-only type dependency).
 
-# Known limitations
+## Known limitations
 
 - **Lossless formats only.** LSB/PVD survive PNG/BMP but not JPEG — JPEG recompression destroys the hidden data. Encode/decode against raw pixels, not re-encoded JPEGs.
 - **RGB channels only; alpha is never touched.** Data is embedded exclusively in the R/G/B channels. The alpha channel is passed through byte-exact — real images have near-uniform alpha, so hiding data there is an obvious steganalysis tell. (Alpha-channel embedding may become an opt-in policy later.)
 - **Transparent and premultiplied-alpha images are risky carriers.** RGB data embedded in fully-transparent pixels (`alpha = 0`) can be discarded by downstream flatten/export steps, and premultiplied-alpha pipelines mangle the low RGB bits on round-trip. Prefer opaque images as carriers.
+
+## Learn more
+
+The [design notes](docs/README.md) explain how the GPU backend works: how the work
+is split between GPU workers, where each payload bit goes, what the kernels do line
+by line, how data moves between CPU and GPU memory, and how to benchmark it.
 
 ## License
 

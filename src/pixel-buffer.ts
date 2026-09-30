@@ -2,10 +2,11 @@
  * Core pixel buffer type and helpers.
  *
  * The whole library operates on this one small, dependency-free contract rather
- * than on image files. It is structurally compatible with the browser's
- * `ImageData`, so a `CanvasRenderingContext2D.getImageData()` result can be
- * passed straight in; on the server, wrap a decoded buffer (e.g. from `sharp`
- * or `pngjs`) in the same shape. Image decode/encode is the consumer's job.
+ * than on image files. It mirrors the browser's `ImageData` (`data`, `width`,
+ * `height`) and adds a `channels` count, so a `getImageData()` result converts
+ * with `createPixelBuffer(image.data, image.width, image.height, 4)`. On the
+ * server, wrap a decoded buffer (e.g. from `sharp` or `pngjs`) the same way.
+ * Image decode/encode is the consumer's job.
  */
 
 /** Number of interleaved colour channels in a pixel buffer. */

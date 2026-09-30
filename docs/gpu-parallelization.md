@@ -8,6 +8,8 @@
 >
 > Companions: `gpu-bit-mapping.md` (the index arithmetic) and
 > `gpu-kernels-explained.md` (a plain-English read of the kernel code).
+>
+> Terms used across the guides are defined in the [glossary](README.md#glossary).
 
 ## Start here: a GPU job is a Celery job
 
@@ -174,29 +176,12 @@ to the next slot" (_distribute_), each task asks "**given the 4 bytes I own,
 which payload bits, if any, land in them?**" (_derive_) — the CPU's mapping run
 backwards.
 
-Worked example — what `embed_word(0)` computes, default masks `[1,1,1]` (just
-the LSB of R, G, B -> 3 slots per pixel), RGBA image, so word 0 = bytes 0-3 =
-pixel 0:
-
-```
-byte 0 = R0:  global offset 0 -> pixel 0, channel 0 (R) -> embeddable
-              R's slot is slot 0 -> payload-bit index = pixel*3 + 0 = 0
-              if 0 < totalStreamBits:  set plane 0 of R0 = streamBit(0)
-byte 1 = G0:  offset 1 -> pixel 0, channel 1 (G) -> slot 1 -> bit index 1
-              set plane 0 of G0 = streamBit(1)
-byte 2 = B0:  offset 2 -> pixel 0, channel 2 (B) -> slot 2 -> bit index 2
-              set plane 0 of B0 = streamBit(2)
-byte 3 = A0:  offset 3 -> channel 3 = ALPHA -> not embeddable -> copy through untouched
---------------------------------------------------------------------------------
-reassemble the 4 (maybe-modified) bytes into one u32 -> write output word 0
-```
-
-`embed_word(0)` figured out _exactly_ which payload bits touch its bytes **from
-the number 0 alone** — no shared counter, no dependency on any other task.
-`embed_word(1)` does the identical reasoning for word 1, `embed_word(250000)`
-for word 250000, all at once. Any byte whose bit index is `>= totalStreamBits`
-(past the payload), and every alpha byte, is simply copied through — that's how
-the untouched remainder of the image survives.
+For example, with the default masks on an RGBA image, `embed_word(0)` works out
+from the number 0 alone that bytes R0, G0 and B0 take payload bits 0, 1 and 2, and
+that A0 is copied through untouched. `embed_word(1)` does the same for word 1, and
+so does every other task, all at once, with no shared counter. Any byte past the
+payload, and every alpha byte, keeps its original value.
+[gpu-bit-mapping.md](gpu-bit-mapping.md) works through this example bit by bit.
 
 Two footnotes worth keeping:
 
@@ -217,17 +202,14 @@ of consecutive words.
 - **RGBA** — 1 word, 1 pixel. Identical to the picture above.
 - **RGB** — 3 words, 4 pixels (12 bytes).
 
-The reason is _not_ race-avoidance — single-word tasks are already race-free,
-since each byte lives in exactly one word and each word would have exactly one
-owner. The reason is arithmetic. To handle byte 3 of an RGB image, a task must
-know it is pixel 1's red channel, which means computing `byte / carrierChannels`
-— and TypeGPU compiles integer division on `u32` as **`f32` division**, exact
-only up to 2^24. On a large carrier that silently produces wrong bytes. Sizing
-blocks to `lcm(carrierChannels, 4)` makes a block's first pixel a plain multiple
-of the task index, so the division disappears.
-
-`gpu-bit-mapping.md` covers this in full, including why the two constraints
-(whole words, whole pixels) are separate things.
+The reason is _not_ race-avoidance: single-word tasks are already race-free, since
+each word would still have exactly one owner. The reason is arithmetic. Finding
+which pixel a byte belongs to takes a division, and TypeGPU compiles integer
+division as `f32` division, which is exact only up to 2^24. Sizing blocks to
+`lcm(carrierChannels, 4)` bytes makes a block's first pixel a plain multiple of its
+index, so the division disappears. [gpu-bit-mapping.md](gpu-bit-mapping.md) covers
+this in full, with a worked example, and explains why whole words and whole pixels
+are separate constraints.
 
 ## Grid-stride: why workers are not one-per-block
 
@@ -312,9 +294,7 @@ word still has exactly one writer. The partition simply happens by remainder now
 instead of by identity.
 
 Two incidental benefits: fewer, longer-lived workers mean less launch overhead, and
-each worker doing more work amortises the fixed per-dispatch cost — which is the
-right direction, since the host-side upload and readback currently dominate this
-path.
+each worker doing more work spreads the fixed per-dispatch cost over more blocks.
 
 ## Is extraction parallel too?
 
@@ -426,10 +406,11 @@ Adjacent extract tasks read carrier words **32 apart**
 adjacent words. Strided reads coalesce worse than contiguous ones, so extraction
 should be expected to be the more memory-bound of the two.
 
-That is an expectation, not a measurement — at the time of writing no dispatch
-has run on real hardware. If a benchmark later shows extraction lagging, this
-stride is the first place to look, and the fix would be restructuring so that
-consecutive tasks handle consecutive pixels rather than consecutive output words.
+That is still an expectation rather than a measurement: the benchmark times whole
+calls, not the kernel on its own, so it can't isolate this effect. If extraction
+ever lags, this stride is the first place to look, and the fix would be
+restructuring so that consecutive tasks handle consecutive pixels rather than
+consecutive output words.
 
 ## Recap in one breath
 
