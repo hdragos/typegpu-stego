@@ -1,0 +1,95 @@
+# Where the data goes during one GPU call
+
+> Context: design notes for the GPU backend in `typegpu-stego`. The other guides
+> explain what happens _inside_ the kernel: who does which work
+> ([gpu-parallelization.md](gpu-parallelization.md)), which bit goes where
+> ([gpu-bit-mapping.md](gpu-bit-mapping.md)) and the kernel code itself
+> ([gpu-kernels-explained.md](gpu-kernels-explained.md)). This one covers what
+> happens _around_ it: which buffers exist, every copy between CPU and GPU memory,
+> how much memory a call takes, and when that memory is freed.
+
+## The GPU can't see your variables
+
+The GPU works on its own memory. It can't read a JavaScript array, so every call
+copies the image into a GPU **buffer**, runs the kernel on it, and copies the
+result back out. The helpers for both directions live in `src/gpu-codec.ts`, and
+`encodeOnGpu` and `decodeOnGpu` in `src/lsb-gpu.ts` put them together.
+
+Here is one encode. Every arrow is a copy.
+
+![Where the bytes go during one GPU encode](images/gpu-memory-round-trip.svg)
+
+## Step by step
+
+1. **Pack.** `packBytesToWords` copies the image into a `Uint32Array`, because
+   the kernels read memory as 32-bit words (`u32`), not as single bytes.
+2. **Upload.** TypeGPU creates each GPU buffer the first time it's needed, which
+   here is the moment the kernel is launched. It opens the new buffer's memory to
+   JavaScript, copies the words in, and then hands the buffer to the GPU. The
+   payload, the plan (which bits of which channels carry data) and a few sizes
+   travel the same way, as three small buffers.
+3. **Run the kernel.** The kernel reads the carrier and the payload, and writes
+   every word of the output buffer. The carrier is bound read-only, so every
+   worker always sees the original pixels.
+4. **Copy on the GPU.** WebGPU doesn't let a buffer be both writable by a kernel
+   and readable by JavaScript. So `readBytes` copies the output into a
+   **staging buffer** that JavaScript is allowed to read.
+5. **Map and copy out.** `mapAsync` is where JavaScript waits for the GPU to
+   finish. It then exposes the staging memory, much like Python's `mmap`. And
+   just as a `memoryview` of an `mmap` becomes invalid once the `mmap` is closed,
+   the mapped range stops being readable once it's unmapped. So `copyMappedBytes`
+   copies the bytes into a new array first.
+
+The work reaches the GPU in two batches. Launching the kernel creates and fills
+the buffers, then submits the compute pass. `readBytes` then submits the copy to
+the staging buffer. The GPU runs them in order, and JavaScript first waits at
+step 5.
+
+## How much memory one call takes
+
+At the end of an encode, six image-sized areas exist at once:
+
+| where | what           | freed                                    |
+| ----- | -------------- | ---------------------------------------- |
+| CPU   | your image     | by you                                   |
+| CPU   | packed words   | by the garbage collector                 |
+| CPU   | result image   | by you                                   |
+| GPU   | carrier buffer | by the garbage collector (see below)     |
+| GPU   | output buffer  | by the garbage collector (see below)     |
+| GPU   | staging buffer | straight away, at the end of `readBytes` |
+
+For a 2048x2048 RGBA image each one is 16 MiB, so a call peaks at about 96 MiB.
+
+Where the GPU side physically lives depends on the hardware. On Apple Silicon the
+CPU and GPU share the same RAM, but WebGPU still makes you copy through buffers.
+On a discrete card, such as an RTX, the GPU buffers live in the card's own memory,
+and the upload and the read-back cross the PCIe connection between the CPU and
+the card.
+
+## When the memory is freed
+
+Only the staging buffer is freed right away: `readBytes` destroys it as soon as
+the bytes are copied out. The other GPU buffers aren't. `root.destroy()` doesn't
+free buffers for a root made with `tgpu.initFromDevice`, so they stay allocated
+until the garbage collector reclaims their JavaScript objects. Releasing them at
+the end of each call is step 3 of issue #22.
+
+## Decode is the same trip, smaller
+
+Decode makes the same round trip, with two differences:
+
+- **The header is read first, on the CPU.** It's only a handful of bytes, so
+  `readPayloadExtent` reads and checks it without the GPU, and learns how long the
+  payload is.
+- **Only the payload comes back.** The output and staging buffers are sized to the
+  payload, not to the image, so the read-back is much smaller.
+
+## Inside the kernel
+
+What happens between the upload and the read-back is covered in the other guides:
+
+- how the image is split between workers:
+  [gpu-parallelization.md](gpu-parallelization.md)
+- which payload bit lands in which carrier bit:
+  [gpu-bit-mapping.md](gpu-bit-mapping.md)
+- the kernel code, line by line: [gpu-kernels-explained.md](gpu-kernels-explained.md)
