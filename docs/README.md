@@ -6,10 +6,10 @@ them in this order.
 
 | document                                             | question it answers                                                                                                                                                                                    |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [gpu-parallelization.md](gpu-parallelization.md)     | **Why is this parallel at all?** The execution model — invocations, workgroups, lanes — explained against task queues and shared-memory threading, and why one worker owns one block of output.        |
+| [gpu-parallelization.md](gpu-parallelization.md)     | **How is the work split?** Workers, workgroups and the grid-stride loop, and why no two workers ever write the same memory.                                                                            |
 | [gpu-memory.md](gpu-memory.md)                       | **Where does the data go?** One GPU call from start to finish: the buffers, every copy between CPU and GPU memory, how much memory it takes, and when it's freed.                                      |
-| [gpu-bit-mapping.md](gpu-bit-mapping.md)             | **Which payload bit goes where?** The index arithmetic: the forward/inverse formula pair, why every division is done on the host, and worked examples for RGB and RGBA.                                |
-| [gpu-kernels-explained.md](gpu-kernels-explained.md) | **What does the code actually do?** A plain-English, line-by-line read of both compute kernels, with traces and a side-by-side comparison.                                                             |
+| [gpu-bit-mapping.md](gpu-bit-mapping.md)             | **Which payload bit goes where?** The mapping on the CPU and the GPU, why the GPU never divides, block sizes, and worked examples for RGB and RGBA.                                                    |
+| [gpu-kernels-explained.md](gpu-kernels-explained.md) | **What does the code do?** A line-by-line read of both kernels, and a side-by-side comparison.                                                                                                         |
 | [benchmarking.md](benchmarking.md)                   | **How do I run the benchmarks?** What the two benchmarks (speed and memory) measure and why, how to run them, how to compare a run against a baseline, and the headless Node + Dawn setup they run on. |
 
 ## Glossary

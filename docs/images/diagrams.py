@@ -453,6 +453,38 @@ DIAGRAMS["worked-example-masks-123.svg"] = document(
 )
 
 # ---------------------------------------------------------------------------
+# gpu-kernels-explained.md: which carrier bits make up payload byte 0 on decode
+# ---------------------------------------------------------------------------
+PAYLOAD_X0, PAYLOAD_STEP, PAYLOAD_W = 206, 34, 30
+GROUPS = [54, 202, 350, 498]  # left edge of pixels 18 to 21
+CARRIER_W, CARRIER_STEP = 40, 44
+harvest = [text(340, 26, "payload byte 0, most significant bit first", "title")]
+for i in range(8):
+    harvest.append(box("hot", PAYLOAD_X0 + PAYLOAD_STEP * i, 44, PAYLOAD_W, 30, str(i), radius=4, title_cls="title mono"))
+sources = [(0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2), (3, 0)]  # (pixel 18 + n, channel)
+for i, (group, channel) in enumerate(sources):
+    source_x = GROUPS[group] + CARRIER_STEP * channel + CARRIER_W / 2
+    harvest.append(arrow(source_x, 188, PAYLOAD_X0 + PAYLOAD_STEP * i + PAYLOAD_W / 2, 78, hot=True))
+for group, gx in enumerate(GROUPS):
+    for channel in range(3):
+        used = (group, channel) in sources
+        harvest.append(
+            box("hot" if used else "neutral faded", gx + CARRIER_STEP * channel, 192, CARRIER_W, 34, "RGB"[channel], radius=4)
+        )
+    harvest.append(text(gx + 64, 242, f"pixel {18 + group}"))
+harvest.append(text(GROUPS[0] + 42, 176, "header"))
+harvest.append(text(GROUPS[3] + 86, 176, "byte 1"))
+harvest.append(text(54, 280, "The 7-byte header fills the first 56 slots, so the payload starts at pixel 18, slot 2.", anchor="start"))
+DIAGRAMS["decode-harvest.svg"] = document(
+    680,
+    300,
+    "Which carrier bits make up payload byte 0",
+    "RGBA, default masks, FULL header. Payload byte 0 is read, most significant bit first, "
+    "from the lowest bit of B in pixel 18, R, G and B in pixels 19 and 20, and R in pixel 21.",
+    harvest,
+)
+
+# ---------------------------------------------------------------------------
 # Write the files
 # ---------------------------------------------------------------------------
 os.makedirs(OUT, exist_ok=True)
