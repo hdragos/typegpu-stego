@@ -222,6 +222,27 @@ DIAGRAMS["gpu-grid-stride.svg"] = document(
 )
 
 # ---------------------------------------------------------------------------
+# gpu-parallelization.md: what each extract worker owns and reads
+# ---------------------------------------------------------------------------
+chunks = []
+for worker, centre in enumerate([140, 340, 540]):
+    first_byte, first_pixel = 12 * worker, 18 + 32 * worker
+    chunks.append(
+        box("hot", centre - 85, 40, 170, 56, f"worker {worker} writes", f"payload bytes {first_byte}–{first_byte + 11}")
+    )
+    chunks.append(arrow(centre, 166, centre, 100, hot=True))
+    chunks.append(box("neutral", centre - 85, 170, 170, 56, "and reads", f"pixels {first_pixel}–{first_pixel + 31}"))
+chunks.append(text(55, 258, "RGBA, default masks: 32 pixels give 96 bits, which is 12 payload bytes.", anchor="start"))
+DIAGRAMS["decode-blocks.svg"] = document(
+    680,
+    278,
+    "What each extract worker owns and reads",
+    "Worker 0 writes payload bytes 0 to 11 and reads pixels 18 to 49; worker 1 writes bytes 12 "
+    "to 23 from pixels 50 to 81; worker 2 writes bytes 24 to 35 from pixels 82 to 113.",
+    chunks,
+)
+
+# ---------------------------------------------------------------------------
 # gpu-bit-mapping.md: one RGBA pixel before and after
 # ---------------------------------------------------------------------------
 carrier = [0xB5, 0x3E, 0x7A, 0xFF]
