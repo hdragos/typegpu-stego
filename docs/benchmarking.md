@@ -128,19 +128,18 @@ for WebGPU, on an Apple (M2) or an NVIDIA (RTX) machine.
 ### Why Node + Dawn, not the browser
 
 - **Scriptable**, with no browser automation.
-- **Measures host memory** (`process.memoryUsage`), which the browser cannot.
-- **Faithful to Chrome.** Chrome _is_ Dawn, so the numbers reflect Chrome on each
-  platform (Metal on the Mac, D3D12 or Vulkan on the RTX). They do **not** reflect
-  Safari — that is WebKit's own implementation.
+- **Measures host memory** (`process.memoryUsage`), which a browser can't.
+- **Close to Chrome.** Chrome uses Dawn too, so the numbers reflect Chrome on each
+  platform (Metal on the Mac, D3D12 or Vulkan on the RTX). They don't reflect
+  Safari, which has its own WebGPU implementation.
 
 The browser harness in `verify/` remains the way to check real browser overhead and
 Safari when that matters.
 
 ### Install
 
-It is one devDependency, `webgpu`. `pnpm install` pulls it, and its tarball bundles
-a prebuilt Dawn binary for every supported platform, so there is **no download and
-no compile**:
+It's one devDependency, `webgpu`. Its package includes a prebuilt Dawn binary for each
+supported platform, so `pnpm install` needs no download or compile step:
 
 | platform            | bundled prebuilt   | Dawn backend |
 | ------------------- | ------------------ | ------------ |
@@ -149,14 +148,13 @@ no compile**:
 | Linux x64           | `linux-x64`        | Vulkan       |
 | Linux arm64         | `linux-arm64`      | Vulkan       |
 
-Only **x64** Windows and Linux are covered, which is right for a desktop RTX box.
-The package picks the binary for the current platform automatically at load time.
-On macOS its postinstall only strips a Gatekeeper quarantine attribute _if present_;
-on a command-line install there is none, so it is a no-op — which is why `webgpu`
-does not need to be listed in `onlyBuiltDependencies`.
+Windows and Linux are covered on x64 only, which suits a desktop RTX machine. The
+package picks the right binary when it loads. On macOS its postinstall step only
+removes a Gatekeeper quarantine flag, which a command-line install doesn't set, so
+`webgpu` doesn't need to be in `onlyBuiltDependencies`.
 
-At run time you need a real GPU driver (a given on any dev machine or the RTX box)
-and no sandbox blocking GPU access.
+At run time it needs a real GPU driver, and nothing, such as a sandbox, blocking
+access to the GPU.
 
 ### Check correctness first
 
@@ -185,27 +183,15 @@ console.log(formatIdentity(identity));
 releaseDawnDevice(); // required — see below
 ```
 
-`getDawnDevice`:
+`getDawnDevice` also installs WebGPU's global constants, which Node lacks and TypeGPU
+needs. It keeps Dawn's GPU instance alive for the life of the process, because the
+instance must outlive every device made from it. It reuses one device across calls,
+and it refuses a software adapter, whose timings would be meaningless.
 
-- installs WebGPU's global constants onto `globalThis` (Node lacks them; TypeGPU
-  needs them — see the gotchas below),
-- pins Dawn's native instance for the process lifetime (also below),
-- reads `adapter.info` field by field, and
-- **throws on a software adapter** — a benchmark on a software rasterizer reports
-  meaningless numbers, so it refuses rather than produce them. The authoritative
-  signal is `adapter.info.isFallbackAdapter`; note the adapter object itself has no
-  `isFallbackAdapter` property in Dawn, so a check against `adapter.isFallbackAdapter`
-  reads `undefined` and silently never fires. Known software-rasterizer names are a
-  secondary heuristic, and the flag is recorded in the identity so a result file
-  proves it came from hardware, and
-- memoises the device, so repeat calls reuse one Dawn instance.
-
-**Call `releaseDawnDevice()` when the script finishes.** While a Dawn device is
-alive it holds handles open and Node never exits, so a script that just falls off
-the end hangs forever — which in CI reads as a silent timeout rather than a failure.
-Destroying the device releases those handles and lets the process exit naturally;
-prefer it to `process.exit()`, which would also discard pending output. Set
-`process.exitCode` if you need a non-zero status.
+Call `releaseDawnDevice()` when the script is done. A live Dawn device keeps Node
+from exiting, so a script that just ends would hang. To report a failure, set
+`process.exitCode` rather than calling `process.exit()`, which can drop pending
+output.
 
 Inject the returned device into the codec the same way any consumer would:
 `createLsbCodec({ gpu: device })`.
@@ -218,22 +204,14 @@ Inject the returned device into the codec the same way any consumer would:
   it — `getDawnDevice({ backend: 'd3d12' })` or `{ backend: 'vulkan' }` — and record
   which, since the two can give different numbers.
 
-  > **⚠️ Unverified.** Nothing in this repo has run on an NVIDIA GPU yet. Everything
-  > below the Apple line is reasoned from the package contents, not observed, so
-  > treat the first RTX run as a test of this setup rather than a routine execution.
-  >
-  > Two things specifically need confirming there:
-  >
-  > 1. **The software-adapter guard.** It has never actually rejected anything —
-  >    Dawn on the Mac declines `forceFallbackAdapter`, so the refusal path is
-  >    unexercised. On a machine with no usable GPU (or a headless runner) it should
-  >    throw rather than return a device. If it silently returns one, the guard is
-  >    still wrong and any numbers from that run are meaningless.
-  > 2. **Backend selection.** Confirm which backend Dawn picks by default and that
-  >    the `backend` option overrides it, then record the choice alongside results.
-  >
-  > Run `pnpm verify:node` first: correctness must pass on that hardware before any
-  > timing is worth collecting.
+  Not verified yet: nothing in this repository has run on an NVIDIA GPU, so this
+  setup comes from the package contents. On the first RTX run, run
+  `pnpm verify:node` first, then check two things:
+
+  1. The software-adapter guard throws on a machine without a usable GPU. It has
+     never been triggered, because Dawn on the Mac ignores `forceFallbackAdapter`.
+  2. Which backend Dawn picks by default, and that the `backend` option overrides
+     it.
 
 ### Reproducibility
 
@@ -245,18 +223,6 @@ For an M2-vs-RTX comparison to mean anything:
 - note that headless CI runners have no GPU, so they fall back to software or fail.
   Benchmarking needs a real machine — a self-hosted GPU runner, or a manual run per
   release.
-
-### Two Node-specific gotchas (why the helper does what it does)
-
-Do not "simplify" these away — the headless proof segfaulted without them:
-
-1. **Global constants.** The browser exposes `GPUBufferUsage`, `GPUMapMode`, and
-   friends ambiently; Node does not, and TypeGPU references them by bare name. The
-   helper installs `webgpu`'s globals onto `globalThis` at import.
-2. **Instance lifetime.** Dawn's native GPU instance must outlive every device made
-   from it. Callers keep only the `device`, so without a reference the instance is
-   garbage-collected mid-use and the process crashes. The helper pins the instance
-   for the process lifetime.
 
 ### Boundary
 
