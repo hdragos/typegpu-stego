@@ -32,7 +32,7 @@
  * `gpu-codec.ts`. This module keeps only what is specific to LSB.
  */
 import * as gpuData from 'typegpu/data';
-import tgpu from 'typegpu';
+import tgpu, { type TgpuComputePipeline, type TgpuRoot } from 'typegpu';
 import { assertValidPixelBuffer, EMBEDDABLE_CHANNELS, type PixelBuffer } from './pixel-buffer';
 import { CapacityExceededError, type Payload, type StegoCodec } from './codec';
 import { addFraming, Framing } from './framing';
@@ -493,84 +493,100 @@ const decodeKernel = tgpu['~unstable'].computeFn({
 // ---------------------------------------------------------------------------
 
 /**
+ * What a codec builds once and keeps, instead of rebuilding on every call: a TypeGPU
+ * root for its device, and the two compute pipelines. TypeGPU compiles a pipeline the
+ * first time it runs and reuses the result after that, so only the first call pays to
+ * compile the kernels.
+ */
+interface LsbGpu {
+  readonly root: TgpuRoot;
+  readonly encodePipeline: TgpuComputePipeline;
+  readonly decodePipeline: TgpuComputePipeline;
+}
+
+/** Build a codec's root and pipelines. Nothing runs on the GPU until the first call. */
+function createLsbGpu(device: GPUDevice): LsbGpu {
+  const root = tgpu.initFromDevice({ device });
+  return {
+    root,
+    encodePipeline: root.createComputePipeline({ compute: encodeKernel }),
+    decodePipeline: root.createComputePipeline({ compute: decodeKernel }),
+  };
+}
+
+/**
  * Embed `stream` into `carrierImage` on the GPU. Every buffer the call creates is
  * destroyed when it ends, whether it succeeds or throws.
  */
 async function encodeOnGpu(
-  device: GPUDevice,
+  gpu: LsbGpu,
   carrierImage: PixelBuffer,
   stream: Uint8Array,
   plan: EmbedPlan,
 ): Promise<PixelBuffer> {
-  const root = tgpu.initFromDevice({ device });
-  try {
-    const carrierWords = packBytesToWords(carrierImage.data);
-    const streamWords = packBytesToWords(stream);
-    const planWords = flattenPlan(plan);
-    const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierImage.channels);
-    const numWords = carrierWords.length;
-    const blockCount = Math.ceil(numWords / wordsPerBlock);
+  const { root, encodePipeline } = gpu;
+  const device = root.device;
+  const carrierWords = packBytesToWords(carrierImage.data);
+  const streamWords = packBytesToWords(stream);
+  const planWords = flattenPlan(plan);
+  const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierImage.channels);
+  const numWords = carrierWords.length;
+  const blockCount = Math.ceil(numWords / wordsPerBlock);
 
-    return await withCallBuffers(async (track) => {
-      // Typed arrays go straight in: TypeGPU copies them into the buffer in one go,
-      // while a plain array of numbers is written one element at a time. Converting
-      // the carrier to a plain array first was most of the cost of a GPU encode.
-      const carrierBuffer = track(
-        root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords).$usage('storage'),
-      );
-      // A zero-length storage buffer is invalid, so keep at least one word.
-      const streamBuffer = track(
-        root
-          .createBuffer(
-            gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)),
-            streamWords.length > 0 ? streamWords : new Uint32Array(1),
-          )
-          .$usage('storage'),
-      );
-      const planBuffer = track(
-        root
-          .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
-          .$usage('storage'),
-      );
-      const outputBuffer = track(
-        root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage'),
-      );
-      const paramsBuffer = track(
-        root
-          .createBuffer(EncodeParams, {
-            slotsPerPixel: plan.slotChannel.length,
-            carrierChannels: carrierImage.channels,
-            wordsPerBlock,
-            pixelsPerBlock,
-            numWords,
-            blockCount,
-            totalBits: stream.length * BITS_PER_BYTE,
-            totalBytes: carrierImage.data.length,
-          })
-          .$usage('uniform'),
-      );
+  return withCallBuffers(async (track) => {
+    // Typed arrays go straight in: TypeGPU copies them into the buffer in one go,
+    // while a plain array of numbers is written one element at a time. Converting
+    // the carrier to a plain array first was most of the cost of a GPU encode.
+    const carrierBuffer = track(
+      root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords).$usage('storage'),
+    );
+    // A zero-length storage buffer is invalid, so keep at least one word.
+    const streamBuffer = track(
+      root
+        .createBuffer(
+          gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)),
+          streamWords.length > 0 ? streamWords : new Uint32Array(1),
+        )
+        .$usage('storage'),
+    );
+    const planBuffer = track(
+      root
+        .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
+        .$usage('storage'),
+    );
+    const outputBuffer = track(
+      root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage'),
+    );
+    const paramsBuffer = track(
+      root
+        .createBuffer(EncodeParams, {
+          slotsPerPixel: plan.slotChannel.length,
+          carrierChannels: carrierImage.channels,
+          wordsPerBlock,
+          pixelsPerBlock,
+          numWords,
+          blockCount,
+          totalBits: stream.length * BITS_PER_BYTE,
+          totalBytes: carrierImage.data.length,
+        })
+        .$usage('uniform'),
+    );
 
-      const bindGroup = root.createBindGroup(encodeLayout, {
-        carrier: carrierBuffer,
-        stream: streamBuffer,
-        plan: planBuffer,
-        output: outputBuffer,
-        params: paramsBuffer,
-      });
-
-      const outputBytes = await withErrorScope(device, 'encode', () => {
-        root
-          .createComputePipeline({ compute: encodeKernel })
-          .with(bindGroup)
-          .dispatchWorkgroups(workgroupCountFor(device, blockCount));
-        return readBytes(device, root.unwrap(outputBuffer), carrierImage.data.length);
-      });
-
-      return { ...carrierImage, data: new Uint8ClampedArray(outputBytes.buffer) };
+    const bindGroup = root.createBindGroup(encodeLayout, {
+      carrier: carrierBuffer,
+      stream: streamBuffer,
+      plan: planBuffer,
+      output: outputBuffer,
+      params: paramsBuffer,
     });
-  } finally {
-    root.destroy();
-  }
+
+    const outputBytes = await withErrorScope(device, 'encode', () => {
+      encodePipeline.with(bindGroup).dispatchWorkgroups(workgroupCountFor(device, blockCount));
+      return readBytes(device, root.unwrap(outputBuffer), carrierImage.data.length);
+    });
+
+    return { ...carrierImage, data: new Uint8ClampedArray(outputBytes.buffer) };
+  });
 }
 
 /**
@@ -581,7 +597,7 @@ async function encodeOnGpu(
  * when it ends, whether it succeeds or throws.
  */
 async function decodeOnGpu(
-  device: GPUDevice,
+  gpu: LsbGpu,
   carrierImage: PixelBuffer,
   plan: EmbedPlan,
   framing: Framing,
@@ -594,66 +610,60 @@ async function decodeOnGpu(
     return new Uint8Array(0);
   }
 
-  const root = tgpu.initFromDevice({ device });
-  try {
-    const carrierWords = packBytesToWords(carrierImage.data);
-    const planWords = flattenPlan(plan);
-    const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
-    const numWords = Math.ceil(count / BYTES_PER_WORD);
-    const blockCount = Math.ceil(numWords / wordsPerBlock);
+  const { root, decodePipeline } = gpu;
+  const device = root.device;
+  const carrierWords = packBytesToWords(carrierImage.data);
+  const planWords = flattenPlan(plan);
+  const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
+  const numWords = Math.ceil(count / BYTES_PER_WORD);
+  const blockCount = Math.ceil(numWords / wordsPerBlock);
 
-    // The one division decode needs, done here in JS where it is exact.
-    const startBit = startByte * BITS_PER_BYTE;
-    const startPixel = Math.floor(startBit / slotsPerPixel);
-    const startSlot = startBit % slotsPerPixel;
+  // The one division decode needs, done here in JS where it is exact.
+  const startBit = startByte * BITS_PER_BYTE;
+  const startPixel = Math.floor(startBit / slotsPerPixel);
+  const startSlot = startBit % slotsPerPixel;
 
-    return await withCallBuffers(async (track) => {
-      const carrierBuffer = track(
-        root
-          .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
-          .$usage('storage'),
-      );
-      const planBuffer = track(
-        root
-          .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
-          .$usage('storage'),
-      );
-      const outputBuffer = track(
-        root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage'),
-      );
-      const paramsBuffer = track(
-        root
-          .createBuffer(DecodeParams, {
-            slotsPerPixel,
-            carrierChannels: carrierImage.channels,
-            wordsPerBlock,
-            pixelsPerBlock,
-            numWords,
-            blockCount,
-            startPixel,
-            startSlot,
-          })
-          .$usage('uniform'),
-      );
+  return withCallBuffers(async (track) => {
+    const carrierBuffer = track(
+      root
+        .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
+        .$usage('storage'),
+    );
+    const planBuffer = track(
+      root
+        .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
+        .$usage('storage'),
+    );
+    const outputBuffer = track(
+      root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage'),
+    );
+    const paramsBuffer = track(
+      root
+        .createBuffer(DecodeParams, {
+          slotsPerPixel,
+          carrierChannels: carrierImage.channels,
+          wordsPerBlock,
+          pixelsPerBlock,
+          numWords,
+          blockCount,
+          startPixel,
+          startSlot,
+        })
+        .$usage('uniform'),
+    );
 
-      const bindGroup = root.createBindGroup(decodeLayout, {
-        carrier: carrierBuffer,
-        plan: planBuffer,
-        output: outputBuffer,
-        params: paramsBuffer,
-      });
-
-      return withErrorScope(device, 'decode', () => {
-        root
-          .createComputePipeline({ compute: decodeKernel })
-          .with(bindGroup)
-          .dispatchWorkgroups(workgroupCountFor(device, blockCount));
-        return readBytes(device, root.unwrap(outputBuffer), count);
-      });
+    const bindGroup = root.createBindGroup(decodeLayout, {
+      carrier: carrierBuffer,
+      plan: planBuffer,
+      output: outputBuffer,
+      params: paramsBuffer,
     });
-  } finally {
-    root.destroy();
-  }
+
+    return withErrorScope(device, 'decode', () => {
+      decodePipeline.with(bindGroup).dispatchWorkgroups(workgroupCountFor(device, blockCount));
+      return readBytes(device, root.unwrap(outputBuffer), count);
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -682,7 +692,8 @@ export class GpuLsbCodec implements StegoCodec {
   private readonly cpu: LsbCodec;
   private readonly plan: EmbedPlan;
   private readonly framing: Framing;
-  private readonly device: GPUDevice | null;
+  /** The root and pipelines for the device, built once; null when there's no device. */
+  private readonly gpu: LsbGpu | null;
   private readonly minGpuBytes: number;
 
   constructor(options: GpuLsbOptions, device: GPUDevice | null) {
@@ -693,7 +704,7 @@ export class GpuLsbCodec implements StegoCodec {
     this.cpu = new LsbCodec(options);
     this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
     this.framing = options.framing ?? Framing.FULL;
-    this.device = device;
+    this.gpu = device === null ? null : createLsbGpu(device);
     const minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
     if (!Number.isFinite(minGpuBytes) || minGpuBytes < 0) {
       throw new RangeError(`minGpuBytes must be a non-negative finite number, got ${minGpuBytes}`);
@@ -703,7 +714,7 @@ export class GpuLsbCodec implements StegoCodec {
 
   /** Whether a GPU device was acquired for this codec. */
   get hasGpu(): boolean {
-    return this.device !== null;
+    return this.gpu !== null;
   }
 
   /** Usable payload capacity of `carrierImage`, in bytes, net of the framing header. */
@@ -713,11 +724,12 @@ export class GpuLsbCodec implements StegoCodec {
 
   /** Which backend {@link encode}/{@link decode} will use for `carrierImage`. */
   backendFor(carrierImage: PixelBuffer): CodecBackend {
-    return this.usesGpu(carrierImage) ? CodecBackend.GPU : CodecBackend.CPU;
+    return this.gpuFor(carrierImage) === null ? CodecBackend.CPU : CodecBackend.GPU;
   }
 
   async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
-    if (!this.usesGpu(carrierImage)) {
+    const gpu = this.gpuFor(carrierImage);
+    if (gpu === null) {
       return this.cpu.encode(carrierImage, payload);
     }
     // Reuse framing and the exact capacity guard from the CPU codec; only the
@@ -727,33 +739,34 @@ export class GpuLsbCodec implements StegoCodec {
     if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
       throw new CapacityExceededError(payload.length, this.cpu.capacity(carrierImage));
     }
-    return encodeOnGpu(this.device!, carrierImage, stream, this.plan);
+    return encodeOnGpu(gpu, carrierImage, stream, this.plan);
   }
 
   async decode(carrierImage: PixelBuffer): Promise<Payload> {
-    if (!this.usesGpu(carrierImage)) {
+    const gpu = this.gpuFor(carrierImage);
+    if (gpu === null) {
       return this.cpu.decode(carrierImage);
     }
     assertValidPixelBuffer(carrierImage);
-    return decodeOnGpu(this.device!, carrierImage, this.plan, this.framing);
+    return decodeOnGpu(gpu, carrierImage, this.plan, this.framing);
   }
 
   /**
-   * True when a device is present and `carrierImage` sits within the GPU's usable
-   * size window: at or above the {@link minGpuBytes} threshold (below which the
-   * round-trip overhead is not worth it) and at or below
-   * {@link maxGpuCarrierBytes} (above which the GPU path would overflow a `u32`
-   * bound or exceed the device's storage-buffer limit). Outside that window the
-   * caller falls back to the CPU codec.
+   * The GPU to run `carrierImage` on, or null to use the CPU. The GPU is used when a
+   * device is present and `carrierImage` sits within its usable size window: at or
+   * above the {@link minGpuBytes} threshold (below which the round-trip overhead is
+   * not worth it) and at or below {@link maxGpuCarrierBytes} (above which the GPU path
+   * would overflow a `u32` bound or exceed the device's storage-buffer limit).
    */
-  private usesGpu(carrierImage: PixelBuffer): boolean {
-    if (this.device === null) {
-      return false;
+  private gpuFor(carrierImage: PixelBuffer): LsbGpu | null {
+    if (this.gpu === null) {
+      return null;
     }
     const carrierByteCount = carrierImage.data.length;
-    return (
-      carrierByteCount >= this.minGpuBytes && carrierByteCount <= maxGpuCarrierBytes(this.device)
-    );
+    const fits =
+      carrierByteCount >= this.minGpuBytes &&
+      carrierByteCount <= maxGpuCarrierBytes(this.gpu.root.device);
+    return fits ? this.gpu : null;
   }
 }
 

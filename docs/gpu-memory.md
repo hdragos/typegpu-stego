@@ -74,6 +74,10 @@ Every buffer a call creates is destroyed when the call ends, whether it succeeds
 throws; `withCallBuffers` in `src/gpu-codec.ts` takes care of that. The staging buffer
 goes even sooner, as soon as `readBytes` has copied the bytes out.
 
+What lives on is built once per codec: the TypeGPU root for its device, and the two
+compute pipelines. TypeGPU compiles each pipeline the first time it runs, so only a
+codec's first GPU call pays to compile the kernels.
+
 ## Decode is the same trip, smaller
 
 Decode makes the same round trip, with two differences:
