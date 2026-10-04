@@ -368,8 +368,8 @@ for group, gx in enumerate(GROUP_X):
     mapping.append(arrow(gx + 81, 190, gx + 81, 210))
 mapping += slot_cells("gpu", 214)
 for group, gx in enumerate(GROUP_X):
-    mapping.append(text(gx + 81, 266, f"bit = {group} × 3 + slot", "label mono"))
-mapping.append(text(57, 300, "Same rule both ways. The GPU only multiplies, so no worker waits for another.", anchor="start"))
+    mapping.append(text(gx + 81, 266, f"{group} × 3 + slot", "label mono"))
+mapping.append(text(57, 300, "Cells show streamBitIndex = pixel × 3 + slot. The GPU only multiplies.", anchor="start"))
 DIAGRAMS["cpu-vs-gpu-mapping.svg"] = document(
     680,
     320,

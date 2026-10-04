@@ -50,7 +50,9 @@ possible revert back to plain-english
 - Clean and teachable over clever — this is a didactic / CV project.
 - Comments explain _why_; use worked examples and ASCII tables for bit/byte and
   data-layout details. Match the surrounding comment density.
-- Descriptive, self-explaining names (`slotsPerPixel`, `pixelByteOffset`).
+- Descriptive, self-explaining names (`slotsPerPixel`, `globalPixelIndex`).
+- One name per concept across the CPU code, the GPU code and the docs. The table in
+  `docs/gpu-bit-mapping.md` lists them; extend it rather than invent a synonym.
 - Keep the public surface deliberate: `index.ts` re-exports selectively;
   internal helpers stay unexported.
 
