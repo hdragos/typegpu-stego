@@ -32,7 +32,8 @@
     "typecheck": "tsc --noEmit",
     "verify:node": "pnpm build && node benchmark/verify-node.mjs",
     "benchmark": "pnpm build && node --expose-gc benchmark/run.mjs",
-    "benchmark:compare": "node benchmark/compare.mjs"
+    "benchmark:compare": "node benchmark/compare.mjs",
+    "docs:diagrams": "python3 docs/images/diagrams.py"
   },
   "keywords": [
     "steganography",

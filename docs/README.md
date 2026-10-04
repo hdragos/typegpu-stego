@@ -56,3 +56,8 @@ output with the CPU codec byte for byte:
 
 Both import `dist/`, so they also confirm that the tsup plugin baked the kernel
 metadata into the published artifact correctly.
+
+## Diagrams
+
+The SVG diagrams in `images/` are drawn by `images/diagrams.py`. To change one, edit
+the script and run `pnpm docs:diagrams`; don't edit the SVG files by hand.
