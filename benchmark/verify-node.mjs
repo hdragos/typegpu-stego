@@ -40,6 +40,28 @@ for (const [name, width, height, channels] of CASES) {
   }
 }
 
+// Many large calls through one codec: each call must free its buffers, and nothing
+// may go wrong after the first call.
+const STRESS_SIDE = 2048;
+const STRESS_ROUND_TRIPS = 100;
+const stressImage = makeCarrierImage(STRESS_SIDE, STRESS_SIDE, 4);
+const stressCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
+const stressStarted = performance.now();
+let stressOk = stressCodec.backendFor(stressImage) === CodecBackend.GPU;
+for (let roundTrip = 0; stressOk && roundTrip < STRESS_ROUND_TRIPS; roundTrip++) {
+  const encoded = await stressCodec.encode(stressImage, payload);
+  stressOk = equalBytes(await stressCodec.decode(encoded), payload);
+}
+const stressSeconds = ((performance.now() - stressStarted) / 1000).toFixed(1);
+console.log(
+  `  ${stressOk ? 'PASS' : 'FAIL'}  ${STRESS_ROUND_TRIPS} round trips of ${STRESS_SIDE}x${STRESS_SIDE} RGBA through one codec (${stressSeconds} s)`,
+);
+if (stressOk) {
+  passed++;
+} else {
+  failed++;
+}
+
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 
 // Release the GPU device rather than calling process.exit(): a live Dawn device

@@ -5,6 +5,8 @@ import {
   GpuBackendError,
   packBytesToWords,
   copyMappedBytes,
+  withCallBuffers,
+  withErrorScope,
   workgroupCountFor,
 } from './gpu-codec';
 
@@ -110,5 +112,83 @@ describe('dispatch sizing', () => {
     expect(workgroupCountFor(defaultDevice, rgbaBlocks(512))).toBe(4096); // was fine
     expect(workgroupCountFor(defaultDevice, rgbaBlocks(2048))).toBe(65535); // was 65,536 -> rejected
     expect(workgroupCountFor(defaultDevice, 3840 * 2160)).toBe(65535); // 4K: was 129,600 -> rejected
+  });
+});
+
+describe('withCallBuffers', () => {
+  // Stand-ins for TypeGPU buffers: all the helper needs is destroy().
+  const makeBuffer = () => {
+    const buffer = {
+      destroyed: false,
+      destroy: () => {
+        buffer.destroyed = true;
+      },
+    };
+    return buffer;
+  };
+
+  it('destroys every tracked buffer when the work succeeds, and returns its result', async () => {
+    const buffers = [makeBuffer(), makeBuffer()];
+    const result = await withCallBuffers(async (track) => {
+      for (const buffer of buffers) {
+        track(buffer);
+      }
+      return 'done';
+    });
+    expect(result).toBe('done');
+    expect(buffers.map((buffer) => buffer.destroyed)).toEqual([true, true]);
+  });
+
+  it('destroys every tracked buffer when the work throws', async () => {
+    const created = makeBuffer();
+    const call = withCallBuffers(async (track) => {
+      track(created);
+      throw new Error('dispatch failed');
+    });
+    await expect(call).rejects.toThrow('dispatch failed');
+    expect(created.destroyed).toBe(true);
+  });
+
+  it('leaves buffers it was never given alone', async () => {
+    const untracked = makeBuffer();
+    await withCallBuffers(async () => undefined);
+    expect(untracked.destroyed).toBe(false);
+  });
+});
+
+describe('withErrorScope', () => {
+  // A stand-in for the two GPUDevice methods the helper uses, recording each call.
+  const deviceReporting = (error: { message: string } | null) => {
+    const calls: string[] = [];
+    const device = {
+      pushErrorScope: (filter: string) => calls.push(`push ${filter}`),
+      popErrorScope: async () => {
+        calls.push('pop');
+        return error;
+      },
+    } as unknown as GPUDevice;
+    return { device, calls };
+  };
+
+  it('returns the result from inside a validation scope it closes again', async () => {
+    const { device, calls } = deviceReporting(null);
+    expect(await withErrorScope(device, 'encode', async () => 42)).toBe(42);
+    expect(calls).toEqual(['push validation', 'pop']);
+  });
+
+  it('turns an error the device reports into a GpuBackendError', async () => {
+    const { device } = deviceReporting({ message: 'invalid buffer' });
+    const call = withErrorScope(device, 'decode', async () => 0);
+    await expect(call).rejects.toBeInstanceOf(GpuBackendError);
+    await expect(call).rejects.toThrow('GPU validation error during decode: invalid buffer');
+  });
+
+  it('closes the scope and rethrows when the work itself throws', async () => {
+    const { device, calls } = deviceReporting(null);
+    const call = withErrorScope(device, 'encode', async () => {
+      throw new Error('map failed');
+    });
+    await expect(call).rejects.toThrow('map failed');
+    expect(calls).toEqual(['push validation', 'pop']);
   });
 });

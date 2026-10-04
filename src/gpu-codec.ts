@@ -9,6 +9,8 @@
  * - which backend ran a call ({@link CodecBackend}), and the error a failed GPU run
  *   raises ({@link GpuBackendError});
  * - moving bytes to the GPU ({@link packBytesToWords}) and back ({@link readBytes});
+ * - running one call's GPU work: freeing its buffers when it ends
+ *   ({@link withCallBuffers}) and checking it for errors ({@link withErrorScope});
  * - sizing a dispatch for a grid-stride kernel ({@link workgroupCountFor}).
  *
  * Finding a device to run on is a separate job, done in `gpu.ts`.
@@ -103,6 +105,70 @@ export async function readBytes(
   } finally {
     staging.destroy();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Running one call's GPU work
+// ---------------------------------------------------------------------------
+
+/** Anything that holds GPU memory until it's destroyed, such as a TypeGPU buffer. */
+export interface Destroyable {
+  destroy(): void;
+}
+
+/**
+ * Run one call's GPU work, and destroy every buffer it registers with `track` when
+ * the work ends, whether it succeeds or throws. Without this, a call's buffers stay
+ * allocated until the garbage collector reclaims their JavaScript objects, so a page
+ * that encodes a few large photos in a row could hold hundreds of MB of GPU memory.
+ */
+export async function withCallBuffers<T>(
+  work: (track: <B extends Destroyable>(buffer: B) => B) => Promise<T>,
+): Promise<T> {
+  const buffers: Destroyable[] = [];
+  const track = <B extends Destroyable>(buffer: B): B => {
+    buffers.push(buffer);
+    return buffer;
+  };
+  try {
+    return await work(track);
+  } finally {
+    for (const buffer of buffers) {
+      buffer.destroy();
+    }
+  }
+}
+
+/**
+ * The errors a GPU call checks for: validation errors, which mean the device rejected
+ * the shader, a buffer or the compute pass. Typed as `GPUErrorFilter`, so only valid
+ * values compile.
+ */
+const ERROR_FILTER: GPUErrorFilter = 'validation';
+
+/**
+ * Run GPU work inside an error scope, and throw a {@link GpuBackendError} if the
+ * device reports an error. The scope is closed even when the work throws, so a
+ * failed call can't leave it open to catch the next call's errors.
+ */
+export async function withErrorScope<T>(
+  device: GPUDevice,
+  stage: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  device.pushErrorScope(ERROR_FILTER);
+  let result: T;
+  try {
+    result = await work();
+  } catch (failure) {
+    await device.popErrorScope();
+    throw failure;
+  }
+  const error = await device.popErrorScope();
+  if (error) {
+    throw new GpuBackendError(`GPU validation error during ${stage}: ${error.message}`);
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------

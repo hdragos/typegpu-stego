@@ -56,8 +56,8 @@ At the end of an encode, six image-sized areas exist at once:
 | CPU   | your image     | by you                                   |
 | CPU   | packed words   | by the garbage collector                 |
 | CPU   | result image   | by you                                   |
-| GPU   | carrier buffer | by the garbage collector (see below)     |
-| GPU   | output buffer  | by the garbage collector (see below)     |
+| GPU   | carrier buffer | when the call ends                       |
+| GPU   | output buffer  | when the call ends                       |
 | GPU   | staging buffer | straight away, at the end of `readBytes` |
 
 For a 2048x2048 RGBA image each one is 16 MiB, so a call peaks at about 96 MiB.
@@ -70,11 +70,9 @@ the card.
 
 ## When the memory is freed
 
-Only the staging buffer is freed right away: `readBytes` destroys it as soon as
-the bytes are copied out. The other GPU buffers aren't. `root.destroy()` doesn't
-free buffers for a root made with `tgpu.initFromDevice`, so they stay allocated
-until the garbage collector reclaims their JavaScript objects. Releasing them at
-the end of each call is step 3 of issue #22.
+Every buffer a call creates is destroyed when the call ends, whether it succeeds or
+throws; `withCallBuffers` in `src/gpu-codec.ts` takes care of that. The staging buffer
+goes even sooner, as soon as `readBytes` has copied the bytes out.
 
 ## Decode is the same trip, smaller
 
