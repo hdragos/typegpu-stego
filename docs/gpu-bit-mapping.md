@@ -8,9 +8,29 @@
 > Terms are defined in the [glossary](README.md#glossary).
 >
 > Names in code formatting are identifiers in `src/lsb.ts` and `src/lsb-gpu.ts`;
-> shared GPU constants, such as `BYTES_PER_WORD`, are in `src/gpu-codec.ts`. Names
-> ending in `Index` are positions: `local` ones count from the start of a block,
-> `global` ones from the start of the image or buffer.
+> shared GPU constants, such as `BYTES_PER_WORD`, are in `src/gpu-codec.ts`.
+
+## Names
+
+The CPU code, the GPU code and these guides use the same names for the same things. A
+name ending in `Index` is a position, and the same name without it is the value there.
+`local` positions count from the start of a block, `global` ones from the start of the
+image or buffer.
+
+| name                                            | meaning                                                                                        |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `carrier`                                       | the image's bytes, read but never changed                                                      |
+| `output`                                        | the bytes being written: a copy of the carrier when encoding, the payload when decoding        |
+| `stream`                                        | the bytes being embedded: the framing header, then the payload                                 |
+| `streamByteIndex`, `streamByte`                 | a byte of the stream: where it is, and its value                                               |
+| `streamBitIndex`, `streamBit`                   | a bit of the stream, counted from the start of the stream                                      |
+| `bitFromMsb`                                    | a bit's position within its byte, counted from the most significant bit                        |
+| `globalPixelIndex`                              | a pixel's position in the image                                                                |
+| `pixelFirstByteIndex`                           | where the current pixel starts: the CPU's running form of `globalPixelIndex * carrierChannels` |
+| `slot`, `channel`, `plane`                      | a slot of the pixel, and the channel and bit-plane it points to                                |
+| `globalByteIndex`                               | when encoding: a byte's position in the image, which the output shares                         |
+| `carrierByteIndex`, `carrierByte`, `carrierBit` | when decoding: a carrier byte's position, its value, and the bit read from it                  |
+| `byte`, `word`                                  | the byte or 32-bit word being changed or built                                                 |
 
 ## The rule
 
@@ -42,8 +62,8 @@ out of 255.
 
 ![The CPU walks the stream with one cursor; each GPU worker computes the bits of its own pixel](images/cpu-vs-gpu-mapping.svg)
 
-The CPU (`embedBytes` in `src/lsb.ts`) walks the stream in order with a cursor: the
-current pixel and slot. Each bit moves the cursor one slot forward, and when a pixel's
+The CPU (`embedBytes` in `src/lsb.ts`) walks the stream in order with a cursor:
+`slot`, and `pixelFirstByteIndex`, where the current pixel starts. Each bit moves the cursor one slot forward, and when a pixel's
 slots run out, the cursor moves to the next pixel. Every position depends on the one
 before, so the loop handles one bit at a time.
 
@@ -122,7 +142,8 @@ for each localPixelIndex in the block, and each channel R, G, B:
     skip if streamBitIndex >= totalBits                 (past the end of the payload)
     streamByteIndex = streamBitIndex >> 3
     streamByte      = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3)
-    byte            = setBitPlane(byte, plane, bitOfByte(streamByte, streamBitIndex & 7))
+    streamBit       = bitOfByte(streamByte, streamBitIndex & 7)
+    byte            = setBitPlane(byte, plane, streamBit)
 
   output[globalWordIndex] = withByte(output[globalWordIndex], localByteIndex & 3, byte)
 ```

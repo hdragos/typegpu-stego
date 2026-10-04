@@ -83,7 +83,9 @@ for (slot = 0 .. slotsPerPixel) {
 
   const streamByteIndex = streamBitIndex >> 3;
   const streamByte = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3);
-  byte = setBitPlane(byte, plan[2 * slot + 1], bitOfByte(streamByte, streamBitIndex & 7));
+  const streamBit = bitOfByte(streamByte, streamBitIndex & 7);
+  const plane = plan[2 * slot + 1];
+  byte = setBitPlane(byte, plane, streamBit);
 }
 
 output[globalWordIndex] = withByte(output[globalWordIndex], localByteIndex & 3, byte);
@@ -110,7 +112,7 @@ bits make up its payload, rather than which payload bits go into its pixels.
 ```ts
 for (localWordIndex = 0 .. wordsPerBlock)   // each output word
   for (subByteIndex = 0 .. 4)               // its 4 bytes
-    for (bitInByte = 0 .. 8)                // each byte's 8 bits
+    for (bitFromMsb = 0 .. 8)               // each byte's 8 bits, most significant first
 ```
 
 ### A cursor instead of a formula
@@ -157,7 +159,8 @@ const channel = plan[2 * slot];
 const plane = plan[2 * slot + 1];
 const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
 const carrierByte = byteOfWord(carrier[carrierByteIndex >> 2], carrierByteIndex & 3);
-byte = byte | (((carrierByte >> plane) & 1) << (7 - bitInByte));
+const carrierBit = (carrierByte >> plane) & 1;
+byte = byte | (carrierBit << (7 - bitFromMsb));
 ```
 
 The bit at `plane` goes into the output byte, most significant first, in the order

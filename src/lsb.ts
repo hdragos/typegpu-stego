@@ -50,26 +50,23 @@ export interface LsbOptions {
  * count per pixel (`slotsPerPixel`) is also the bits-per-pixel used for capacity.
  *
  * An `EmbedPlan` is the ordered list of those slots for ONE pixel — a template
- * stamped onto every pixel in turn. `slotChannel[j]` / `slotPlane[j]` give the
- * channel (0=R, 1=G, 2=B) and bit-plane of the j-th slot. Payload bits fill the
- * global sequence pixel by pixel: all of pixel 0's slots, then pixel 1's, etc.
+ * stamped onto every pixel in turn. `slotChannel[slot]` / `slotPlane[slot]` give
+ * the channel (0=R, 1=G, 2=B) and bit-plane of that slot. Stream bits fill the
+ * slots pixel by pixel: all of pixel 0's slots, then pixel 1's, and so on.
  *
  * Worked example — masks `[1, 2, 3]` on an RGBA image (4 bytes/pixel), giving
  * four slots per pixel (R/bit0, G/bit1, B/bit0, B/bit1):
  *
- * payload bit:      0     1     2     3   │  4     5     6     7   │ 8 …
- * pixel:            0     0     0     0   │  1     1     1     1   │ 2
- * slot:             0     1     2     3   │  0     1     2     3   │ 0
- * pixelByteOffset:  0     0     0     0   │  4     4     4     4   │ 8
- * → data byte:      0     1     2     2   │  4     5     6     6   │ 8
- * → bit-plane:      0     1     0     1   │  0     1     0     1   │ 0
+ * streamBitIndex:      0     1     2     3   │  4     5     6     7   │ 8 …
+ * globalPixelIndex:    0     0     0     0   │  1     1     1     1   │ 2
+ * slot:                0     1     2     3   │  0     1     2     3   │ 0
+ * pixelFirstByteIndex: 0     0     0     0   │  4     4     4     4   │ 8
+ * → carrier byte:      0     1     2     2   │  4     5     6     6   │ 8
+ * → bit-plane:         0     1     0     1   │  0     1     0     1   │ 0
  *
- * Egg-carton analogy: each pixel is a small carton with `slotsPerPixel` cups,
- * and the plan is the blueprint of one carton (which cup maps to which channel
- * and bit-plane). You drop payload bits into the cups left-to-right, carton
- * after carton; when a carton is full you move to the next. In the embed/extract
- * loops, `slot` is which cup in the current carton, and `pixelByteOffset` is
- * where that carton begins in `data`.
+ * The embed and extract loops walk this sequence with a cursor: `slot` is the
+ * current slot, and `pixelFirstByteIndex` is where the current pixel starts. When
+ * a pixel's slots run out, the cursor moves on to the next pixel.
  */
 export interface EmbedPlan {
   readonly slotChannel: number[];
@@ -126,7 +123,7 @@ export class LsbCodec implements StegoCodec {
     // just the payload. Checking the stream — rather than `payload.length` vs.
     // `capacity()` — also rejects carriers too small to hold even the header,
     // which `capacity()` clamps to 0 and would otherwise let an empty payload
-    // slip through (mirrors decode's `storable < header` guard).
+    // slip through (mirrors decode's `storable < headerSize` guard).
     const stream = addFraming(payload, this.framing);
     if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
       throw new CapacityExceededError(payload.length, this.capacity(carrierImage));
@@ -134,10 +131,10 @@ export class LsbCodec implements StegoCodec {
 
     // Copy first: the caller's buffer is never mutated, and copying the whole
     // array preserves the alpha bytes byte-exact for free.
-    const data = new Uint8ClampedArray(carrierImage.data);
-    embedBytes(data, carrierImage.channels, this.plan, stream);
+    const output = new Uint8ClampedArray(carrierImage.data);
+    embedBytes(output, carrierImage.channels, this.plan, stream);
 
-    return { ...carrierImage, data };
+    return { ...carrierImage, data: output };
   }
 
   async decode(carrierImage: PixelBuffer): Promise<Payload> {
@@ -214,18 +211,18 @@ export function readPayloadExtent(
     return { startByte: 0, count: storable };
   }
 
-  const header = HEADER_SIZES[framing];
-  if (storable < header) {
+  const headerSize = HEADER_SIZES[framing];
+  if (storable < headerSize) {
     throw new MalformedStegoError('image too small to contain a header');
   }
 
-  const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, header);
-  const length = readFramedLength(headerBytes, framing);
-  if (length > storable - header) {
+  const headerBytes = extractBytes(carrierImage.data, carrierImage.channels, plan, 0, headerSize);
+  const payloadLength = readFramedLength(headerBytes, framing);
+  if (payloadLength > storable - headerSize) {
     throw new MalformedStegoError('declared payload length is out of range');
   }
 
-  return { startByte: header, count: length };
+  return { startByte: headerSize, count: payloadLength };
 }
 
 /**
@@ -248,87 +245,93 @@ export function buildPlan(masks: readonly number[]): EmbedPlan {
 }
 
 /**
- * Embed `bytesToEmbed` into the plan's per-pixel bit slots — one byte at a time,
- * most-significant bit first. Walks the slot sequence (see {@link EmbedPlan}):
- * `slot` and `pixelByteOffset` are advanced incrementally, rolling to the next
- * pixel once the current pixel's slots are full, so the hot loop needs no
- * per-bit division or modulo.
+ * Embed `stream` into the plan's slots, one byte at a time, most significant bit
+ * first, writing into `output`, a copy of the carrier. A cursor walks the slot
+ * sequence (see {@link EmbedPlan}): `slot` and `pixelFirstByteIndex` advance one
+ * step per bit, rolling to the next pixel when the current pixel's slots are full,
+ * so the loop needs no multiplication, division or modulo per bit.
  */
 function embedBytes(
-  data: Uint8ClampedArray,
+  output: Uint8ClampedArray,
   carrierChannels: number,
   plan: EmbedPlan,
-  bytesToEmbed: Uint8Array,
+  stream: Uint8Array,
 ): void {
   const slotsPerPixel = plan.slotChannel.length;
-  let slot = 0; // current slot (cup) within the pixel
-  let pixelByteOffset = 0; // byte offset of the current pixel's first channel
+  let pixelFirstByteIndex = 0;
+  let slot = 0;
 
-  for (let k = 0; k < bytesToEmbed.length; k++) {
-    const byte = bytesToEmbed[k]!;
-    for (let b = BITS_PER_BYTE - 1; b >= 0; b--) {
-      const value = (byte >> b) & 1;
+  for (let streamByteIndex = 0; streamByteIndex < stream.length; streamByteIndex++) {
+    const streamByte = stream[streamByteIndex]!;
+    for (let bitFromMsb = 0; bitFromMsb < BITS_PER_BYTE; bitFromMsb++) {
+      const streamBit = (streamByte >> (BITS_PER_BYTE - 1 - bitFromMsb)) & 1;
+      const channel = plan.slotChannel[slot]!;
       const plane = plan.slotPlane[slot]!;
-      // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
-      // These are byte offsets, not bits — the bit inside the byte is chosen by `plane`.
-      const offset = pixelByteOffset + plan.slotChannel[slot]!;
-      // Write `value` (0 or 1) into bit-plane `plane` of this byte, leaving the
+      // The byte to change: the current pixel's first byte plus the channel (0=R,
+      // 1=G, 2=B). These are byte positions, not bits; `plane` picks the bit.
+      const globalByteIndex = pixelFirstByteIndex + channel;
+      const byte = output[globalByteIndex]!;
+      // Write `streamBit` (0 or 1) into bit-plane `plane` of `byte`, leaving the
       // other seven bits untouched. This is a "clear-then-set":
       //
       //   1 << plane             a mask with only the target bit set
       //                            (plane 2  ->  0b00000100)
       //   ~(1 << plane) & 0xff   that inverted, kept to one byte: every bit
       //                            EXCEPT the target  (->  0b11111011)
-      //   data[offset] & <that>  zeroes the target bit, preserves the other 7
-      //   value << plane         our bit shifted up to the target position
-      //   <cleared> | <that>     ORs it in, so the target bit becomes `value`
+      //   byte & <that>          zeroes the target bit, preserves the other 7
+      //   streamBit << plane     our bit shifted up to the target position
+      //   <cleared> | <that>     ORs it in, so the target bit becomes `streamBit`
       //
       // Clearing first is required: OR alone can only turn a bit ON (to 1); it
       // could never bring a previously-1 bit back down to 0.
-      data[offset] = (data[offset]! & (~(1 << plane) & 0xff)) | (value << plane);
+      output[globalByteIndex] = (byte & (~(1 << plane) & 0xff)) | (streamBit << plane);
       if (++slot === slotsPerPixel) {
         slot = 0;
-        pixelByteOffset += carrierChannels;
+        pixelFirstByteIndex += carrierChannels;
       }
     }
   }
 }
 
 /**
- * Extract `count` bytes starting at byte `startByte` of the embedded stream —
- * one byte at a time, most-significant bit first. The exact inverse of
- * {@link embedBytes}, walking the same slot sequence; its starting position is
- * derived once from `startByte`, not per bit.
+ * Extract `count` bytes, starting at byte `startByte` of the embedded stream, one
+ * byte at a time, most significant bit first. The exact inverse of
+ * {@link embedBytes}: it walks the same slot sequence, and works out its starting
+ * pixel and slot once, from `startByte`.
  */
 export function extractBytes(
-  data: Uint8ClampedArray,
+  carrier: Uint8ClampedArray,
   carrierChannels: number,
   plan: EmbedPlan,
   startByte: number,
   count: number,
 ): Uint8Array {
   const slotsPerPixel = plan.slotChannel.length;
-  const out = new Uint8Array(count);
+  const output = new Uint8Array(count);
 
+  // The only division: where the first bit to read sits.
   const startBit = startByte * BITS_PER_BYTE;
+  let pixelFirstByteIndex = Math.floor(startBit / slotsPerPixel) * carrierChannels;
   let slot = startBit % slotsPerPixel;
-  let pixelByteOffset = Math.floor(startBit / slotsPerPixel) * carrierChannels;
 
-  for (let j = 0; j < count; j++) {
+  for (let outputByteIndex = 0; outputByteIndex < count; outputByteIndex++) {
     let byte = 0;
-    for (let b = BITS_PER_BYTE - 1; b >= 0; b--) {
+    for (let bitFromMsb = 0; bitFromMsb < BITS_PER_BYTE; bitFromMsb++) {
+      const channel = plan.slotChannel[slot]!;
       const plane = plan.slotPlane[slot]!;
-      // Target byte in `data`: pixel start + the channel within it (0=R, 1=G, 2=B).
-      // These are byte offsets, not bits — the bit inside the byte is chosen by `plane`.
-      const offset = pixelByteOffset + plan.slotChannel[slot]!;
-      byte |= ((data[offset]! >> plane) & 1) << b;
+      // The byte to read: the current pixel's first byte plus the channel (0=R,
+      // 1=G, 2=B). These are byte positions, not bits; `plane` picks the bit.
+      const carrierByteIndex = pixelFirstByteIndex + channel;
+      const carrierByte = carrier[carrierByteIndex]!;
+      const carrierBit = (carrierByte >> plane) & 1;
+      byte |= carrierBit << (BITS_PER_BYTE - 1 - bitFromMsb);
       if (++slot === slotsPerPixel) {
         slot = 0;
-        pixelByteOffset += carrierChannels;
+        pixelFirstByteIndex += carrierChannels;
       }
     }
-    out[j] = byte;
+    output[outputByteIndex] = byte;
   }
 
-  return out;
+  return output;
 }

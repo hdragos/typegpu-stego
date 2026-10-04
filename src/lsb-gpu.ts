@@ -399,11 +399,9 @@ const encodeKernel = tgpu['~unstable'].computeFn({
             encodeLayout.$.stream[streamByteIndex >> gpuData.u32(2)]!,
             streamByteIndex & gpuData.u32(3),
           );
-          byte = setBitPlane(
-            byte,
-            encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!,
-            bitOfByte(streamByte, streamBitIndex & gpuData.u32(7)),
-          );
+          const streamBit = bitOfByte(streamByte, streamBitIndex & gpuData.u32(7));
+          const plane = encodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
+          byte = setBitPlane(byte, plane, streamBit);
         }
         encodeLayout.$.output[globalWordIndex] = withByte(
           encodeLayout.$.output[globalWordIndex]!,
@@ -459,7 +457,11 @@ const decodeKernel = tgpu['~unstable'].computeFn({
         subByteIndex++
       ) {
         let byte = gpuData.u32(0);
-        for (let bitInByte = gpuData.u32(0); bitInByte < gpuData.u32(BITS_PER_BYTE); bitInByte++) {
+        for (
+          let bitFromMsb = gpuData.u32(0);
+          bitFromMsb < gpuData.u32(BITS_PER_BYTE);
+          bitFromMsb++
+        ) {
           const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
           const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
           const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
@@ -467,8 +469,9 @@ const decodeKernel = tgpu['~unstable'].computeFn({
             decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
             carrierByteIndex & gpuData.u32(3),
           );
-          // Most-significant bit first, mirroring how embedBytes wrote them.
-          byte = byte | (((carrierByte >> plane) & gpuData.u32(1)) << (gpuData.u32(7) - bitInByte));
+          const carrierBit = (carrierByte >> plane) & gpuData.u32(1);
+          // Most significant bit first, mirroring how embedBytes wrote them.
+          byte = byte | (carrierBit << (gpuData.u32(7) - bitFromMsb));
           slot = slot + gpuData.u32(1);
           if (slot >= params.slotsPerPixel) {
             slot = gpuData.u32(0);
@@ -511,17 +514,19 @@ async function encodeOnGpu(
       .createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords)
       .$usage('storage');
     // A zero-length storage buffer is invalid, so keep at least one word.
-    const streamBuf = root
+    const streamBuffer = root
       .createBuffer(
         gpuData.arrayOf(gpuData.u32, Math.max(1, streamWords.length)),
         streamWords.length > 0 ? streamWords : new Uint32Array(1),
       )
       .$usage('storage');
-    const planBuf = root
+    const planBuffer = root
       .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
-    const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
-    const params = root
+    const outputBuffer = root
+      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords))
+      .$usage('storage');
+    const paramsBuffer = root
       .createBuffer(EncodeParams, {
         slotsPerPixel: plan.slotChannel.length,
         carrierChannels: carrierImage.channels,
@@ -536,10 +541,10 @@ async function encodeOnGpu(
 
     const bindGroup = root.createBindGroup(encodeLayout, {
       carrier: carrierBuffer,
-      stream: streamBuf,
-      plan: planBuf,
-      output,
-      params,
+      stream: streamBuffer,
+      plan: planBuffer,
+      output: outputBuffer,
+      params: paramsBuffer,
     });
 
     device.pushErrorScope('validation');
@@ -548,13 +553,17 @@ async function encodeOnGpu(
       .with(bindGroup)
       .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
-    const bytes = await readBytes(device, root.unwrap(output), carrierImage.data.length);
+    const outputBytes = await readBytes(
+      device,
+      root.unwrap(outputBuffer),
+      carrierImage.data.length,
+    );
     const error = await device.popErrorScope();
     if (error) {
       throw new GpuBackendError(`GPU validation error during encode: ${error.message}`);
     }
 
-    return { ...carrierImage, data: new Uint8ClampedArray(bytes.buffer) };
+    return { ...carrierImage, data: new Uint8ClampedArray(outputBytes.buffer) };
   } finally {
     root.destroy();
   }
@@ -596,11 +605,13 @@ async function decodeOnGpu(
     const carrierBuffer = root
       .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
       .$usage('storage');
-    const planBuf = root
+    const planBuffer = root
       .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
       .$usage('storage');
-    const output = root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage');
-    const params = root
+    const outputBuffer = root
+      .createBuffer(gpuData.arrayOf(gpuData.u32, numWords))
+      .$usage('storage');
+    const paramsBuffer = root
       .createBuffer(DecodeParams, {
         slotsPerPixel,
         carrierChannels: carrierImage.channels,
@@ -615,9 +626,9 @@ async function decodeOnGpu(
 
     const bindGroup = root.createBindGroup(decodeLayout, {
       carrier: carrierBuffer,
-      plan: planBuf,
-      output,
-      params,
+      plan: planBuffer,
+      output: outputBuffer,
+      params: paramsBuffer,
     });
 
     device.pushErrorScope('validation');
@@ -626,7 +637,7 @@ async function decodeOnGpu(
       .with(bindGroup)
       .dispatchWorkgroups(workgroupCountFor(device, blockCount));
 
-    const payload = await readBytes(device, root.unwrap(output), count);
+    const payload = await readBytes(device, root.unwrap(outputBuffer), count);
     const error = await device.popErrorScope();
     if (error) {
       throw new GpuBackendError(`GPU validation error during decode: ${error.message}`);
@@ -732,8 +743,10 @@ export class GpuLsbCodec implements StegoCodec {
     if (this.device === null) {
       return false;
     }
-    const bytes = carrierImage.data.length;
-    return bytes >= this.minGpuBytes && bytes <= maxGpuCarrierBytes(this.device);
+    const carrierByteCount = carrierImage.data.length;
+    return (
+      carrierByteCount >= this.minGpuBytes && carrierByteCount <= maxGpuCarrierBytes(this.device)
+    );
   }
 }
 
