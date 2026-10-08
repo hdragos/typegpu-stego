@@ -139,6 +139,15 @@ export async function withCallBuffers<T>(
   }
 }
 
+/** What a GPU call does: hide a payload in a carrier, or read it back out. */
+export const Operation = {
+  ENCODE: 'encode',
+  DECODE: 'decode',
+} as const;
+
+/** One of the {@link Operation} values. */
+export type Operation = (typeof Operation)[keyof typeof Operation];
+
 /**
  * The errors a GPU call checks for: validation errors, which mean the device rejected
  * the shader, a buffer or the compute pass. Typed as `GPUErrorFilter`, so only valid
@@ -153,7 +162,7 @@ const ERROR_FILTER: GPUErrorFilter = 'validation';
  */
 export async function withErrorScope<T>(
   device: GPUDevice,
-  stage: string,
+  operation: Operation,
   work: () => Promise<T>,
 ): Promise<T> {
   device.pushErrorScope(ERROR_FILTER);
@@ -166,7 +175,7 @@ export async function withErrorScope<T>(
   }
   const error = await device.popErrorScope();
   if (error) {
-    throw new GpuBackendError(`GPU validation error during ${stage}: ${error.message}`);
+    throw new GpuBackendError(`GPU validation error during ${operation}: ${error.message}`);
   }
   return result;
 }

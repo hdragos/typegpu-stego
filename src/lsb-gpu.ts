@@ -40,6 +40,7 @@ import { resolveGpuDevice, type GpuPreference } from './gpu';
 import {
   BYTES_PER_WORD,
   CodecBackend,
+  Operation,
   WORKGROUP_SIZE,
   packBytesToWords,
   readBytes,
@@ -498,14 +499,14 @@ const decodeKernel = tgpu['~unstable'].computeFn({
  * first time it runs and reuses the result after that, so only the first call pays to
  * compile the kernels.
  */
-interface LsbGpu {
+interface LsbPipelines {
   readonly root: TgpuRoot;
   readonly encodePipeline: TgpuComputePipeline;
   readonly decodePipeline: TgpuComputePipeline;
 }
 
 /** Build a codec's root and pipelines. Nothing runs on the GPU until the first call. */
-function createLsbGpu(device: GPUDevice): LsbGpu {
+function buildLsbPipelines(device: GPUDevice): LsbPipelines {
   const root = tgpu.initFromDevice({ device });
   return {
     root,
@@ -519,12 +520,12 @@ function createLsbGpu(device: GPUDevice): LsbGpu {
  * destroyed when it ends, whether it succeeds or throws.
  */
 async function encodeOnGpu(
-  gpu: LsbGpu,
+  pipelines: LsbPipelines,
   carrierImage: PixelBuffer,
   stream: Uint8Array,
   plan: EmbedPlan,
 ): Promise<PixelBuffer> {
-  const { root, encodePipeline } = gpu;
+  const { root, encodePipeline } = pipelines;
   const device = root.device;
   const carrierWords = packBytesToWords(carrierImage.data);
   const streamWords = packBytesToWords(stream);
@@ -580,7 +581,7 @@ async function encodeOnGpu(
       params: paramsBuffer,
     });
 
-    const outputBytes = await withErrorScope(device, 'encode', () => {
+    const outputBytes = await withErrorScope(device, Operation.ENCODE, () => {
       encodePipeline.with(bindGroup).dispatchWorkgroups(workgroupCountFor(device, blockCount));
       return readBytes(device, root.unwrap(outputBuffer), carrierImage.data.length);
     });
@@ -597,7 +598,7 @@ async function encodeOnGpu(
  * when it ends, whether it succeeds or throws.
  */
 async function decodeOnGpu(
-  gpu: LsbGpu,
+  pipelines: LsbPipelines,
   carrierImage: PixelBuffer,
   plan: EmbedPlan,
   framing: Framing,
@@ -610,7 +611,7 @@ async function decodeOnGpu(
     return new Uint8Array(0);
   }
 
-  const { root, decodePipeline } = gpu;
+  const { root, decodePipeline } = pipelines;
   const device = root.device;
   const carrierWords = packBytesToWords(carrierImage.data);
   const planWords = flattenPlan(plan);
@@ -659,7 +660,7 @@ async function decodeOnGpu(
       params: paramsBuffer,
     });
 
-    return withErrorScope(device, 'decode', () => {
+    return withErrorScope(device, Operation.DECODE, () => {
       decodePipeline.with(bindGroup).dispatchWorkgroups(workgroupCountFor(device, blockCount));
       return readBytes(device, root.unwrap(outputBuffer), count);
     });
@@ -693,7 +694,7 @@ export class GpuLsbCodec implements StegoCodec {
   private readonly plan: EmbedPlan;
   private readonly framing: Framing;
   /** The root and pipelines for the device, built once; null when there's no device. */
-  private readonly gpu: LsbGpu | null;
+  private readonly pipelines: LsbPipelines | null;
   private readonly minGpuBytes: number;
 
   constructor(options: GpuLsbOptions, device: GPUDevice | null) {
@@ -704,7 +705,7 @@ export class GpuLsbCodec implements StegoCodec {
     this.cpu = new LsbCodec(options);
     this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
     this.framing = options.framing ?? Framing.FULL;
-    this.gpu = device === null ? null : createLsbGpu(device);
+    this.pipelines = device === null ? null : buildLsbPipelines(device);
     const minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
     if (!Number.isFinite(minGpuBytes) || minGpuBytes < 0) {
       throw new RangeError(`minGpuBytes must be a non-negative finite number, got ${minGpuBytes}`);
@@ -714,7 +715,7 @@ export class GpuLsbCodec implements StegoCodec {
 
   /** Whether a GPU device was acquired for this codec. */
   get hasGpu(): boolean {
-    return this.gpu !== null;
+    return this.pipelines !== null;
   }
 
   /** Usable payload capacity of `carrierImage`, in bytes, net of the framing header. */
@@ -724,12 +725,12 @@ export class GpuLsbCodec implements StegoCodec {
 
   /** Which backend {@link encode}/{@link decode} will use for `carrierImage`. */
   backendFor(carrierImage: PixelBuffer): CodecBackend {
-    return this.gpuFor(carrierImage) === null ? CodecBackend.CPU : CodecBackend.GPU;
+    return this.pipelinesFor(carrierImage) === null ? CodecBackend.CPU : CodecBackend.GPU;
   }
 
   async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
-    const gpu = this.gpuFor(carrierImage);
-    if (gpu === null) {
+    const pipelines = this.pipelinesFor(carrierImage);
+    if (pipelines === null) {
       return this.cpu.encode(carrierImage, payload);
     }
     // Reuse framing and the exact capacity guard from the CPU codec; only the
@@ -739,34 +740,35 @@ export class GpuLsbCodec implements StegoCodec {
     if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
       throw new CapacityExceededError(payload.length, this.cpu.capacity(carrierImage));
     }
-    return encodeOnGpu(gpu, carrierImage, stream, this.plan);
+    return encodeOnGpu(pipelines, carrierImage, stream, this.plan);
   }
 
   async decode(carrierImage: PixelBuffer): Promise<Payload> {
-    const gpu = this.gpuFor(carrierImage);
-    if (gpu === null) {
+    const pipelines = this.pipelinesFor(carrierImage);
+    if (pipelines === null) {
       return this.cpu.decode(carrierImage);
     }
     assertValidPixelBuffer(carrierImage);
-    return decodeOnGpu(gpu, carrierImage, this.plan, this.framing);
+    return decodeOnGpu(pipelines, carrierImage, this.plan, this.framing);
   }
 
   /**
-   * The GPU to run `carrierImage` on, or null to use the CPU. The GPU is used when a
-   * device is present and `carrierImage` sits within its usable size window: at or
-   * above the {@link minGpuBytes} threshold (below which the round-trip overhead is
-   * not worth it) and at or below {@link maxGpuCarrierBytes} (above which the GPU path
-   * would overflow a `u32` bound or exceed the device's storage-buffer limit).
+   * The pipelines to run `carrierImage` through, or null to run it on the CPU. They're
+   * used when a device is present and `carrierImage` sits within the GPU's usable size
+   * window: at or above the {@link minGpuBytes} threshold (below which the round-trip
+   * overhead is not worth it) and at or below {@link maxGpuCarrierBytes} (above which
+   * the GPU path would overflow a `u32` bound or exceed the device's storage-buffer
+   * limit).
    */
-  private gpuFor(carrierImage: PixelBuffer): LsbGpu | null {
-    if (this.gpu === null) {
+  private pipelinesFor(carrierImage: PixelBuffer): LsbPipelines | null {
+    if (this.pipelines === null) {
       return null;
     }
     const carrierByteCount = carrierImage.data.length;
     const fits =
       carrierByteCount >= this.minGpuBytes &&
-      carrierByteCount <= maxGpuCarrierBytes(this.gpu.root.device);
-    return fits ? this.gpu : null;
+      carrierByteCount <= maxGpuCarrierBytes(this.pipelines.root.device);
+    return fits ? this.pipelines : null;
   }
 }
 

@@ -3,6 +3,7 @@ import { StegoError } from './codec';
 import {
   CodecBackend,
   GpuBackendError,
+  Operation,
   packBytesToWords,
   copyMappedBytes,
   withCallBuffers,
@@ -127,12 +128,15 @@ describe('withCallBuffers', () => {
     return buffer;
   };
 
-  it('destroys every tracked buffer when the work succeeds, and returns its result', async () => {
+  it('destroys tracked buffers once the work has finished, and returns its result', async () => {
     const buffers = [makeBuffer(), makeBuffer()];
     const result = await withCallBuffers(async (track) => {
       for (const buffer of buffers) {
         track(buffer);
       }
+      // Stands in for waiting on the GPU, which still needs the buffers afterwards.
+      await Promise.resolve();
+      expect(buffers.map((buffer) => buffer.destroyed)).toEqual([false, false]);
       return 'done';
     });
     expect(result).toBe('done');
@@ -149,15 +153,29 @@ describe('withCallBuffers', () => {
     expect(created.destroyed).toBe(true);
   });
 
-  it('leaves buffers it was never given alone', async () => {
-    const untracked = makeBuffer();
-    await withCallBuffers(async () => undefined);
-    expect(untracked.destroyed).toBe(false);
+  it("destroys only its own call's buffers when calls overlap", async () => {
+    const first = makeBuffer();
+    const second = makeBuffer();
+    let finishSecond: () => void = () => undefined;
+    const secondCall = withCallBuffers(async (track) => {
+      track(second);
+      await new Promise<void>((resolve) => {
+        finishSecond = () => resolve();
+      });
+    });
+    await withCallBuffers(async (track) => {
+      track(first);
+    });
+    expect([first.destroyed, second.destroyed]).toEqual([true, false]);
+    finishSecond();
+    await secondCall;
+    expect(second.destroyed).toBe(true);
   });
 });
 
 describe('withErrorScope', () => {
   // A stand-in for the two GPUDevice methods the helper uses, recording each call.
+  // The work in each test records itself too, so `calls` shows what ran inside the scope.
   const deviceReporting = (error: { message: string } | null) => {
     const calls: string[] = [];
     const device = {
@@ -170,25 +188,30 @@ describe('withErrorScope', () => {
     return { device, calls };
   };
 
-  it('returns the result from inside a validation scope it closes again', async () => {
+  it('runs the work inside a validation scope, closes it, and returns the result', async () => {
     const { device, calls } = deviceReporting(null);
-    expect(await withErrorScope(device, 'encode', async () => 42)).toBe(42);
-    expect(calls).toEqual(['push validation', 'pop']);
+    const result = await withErrorScope(device, Operation.ENCODE, async () => {
+      calls.push('work');
+      return 42;
+    });
+    expect(result).toBe(42);
+    expect(calls).toEqual(['push validation', 'work', 'pop']);
   });
 
   it('turns an error the device reports into a GpuBackendError', async () => {
     const { device } = deviceReporting({ message: 'invalid buffer' });
-    const call = withErrorScope(device, 'decode', async () => 0);
+    const call = withErrorScope(device, Operation.DECODE, async () => 0);
     await expect(call).rejects.toBeInstanceOf(GpuBackendError);
     await expect(call).rejects.toThrow('GPU validation error during decode: invalid buffer');
   });
 
   it('closes the scope and rethrows when the work itself throws', async () => {
     const { device, calls } = deviceReporting(null);
-    const call = withErrorScope(device, 'encode', async () => {
+    const call = withErrorScope(device, Operation.ENCODE, async () => {
+      calls.push('work');
       throw new Error('map failed');
     });
     await expect(call).rejects.toThrow('map failed');
-    expect(calls).toEqual(['push validation', 'pop']);
+    expect(calls).toEqual(['push validation', 'work', 'pop']);
   });
 });
