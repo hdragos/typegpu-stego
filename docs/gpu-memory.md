@@ -88,7 +88,9 @@ the card.
 
 Every buffer a call creates is destroyed when the call ends, whether it succeeds or
 throws; `withCallBuffers` in `src/gpu-codec.ts` takes care of that. The staging buffer
-goes even sooner, as soon as `readBytes` has copied the bytes out.
+goes even sooner, as soon as `readBytes` has copied the bytes out. `pnpm verify:node`
+checks this: it counts the GPU buffers that are alive, and fails if a call leaves
+one behind.
 
 What lives on is built once per codec: the TypeGPU root for its device, and the two
 compute pipelines. TypeGPU compiles each pipeline the first time it runs, so only a

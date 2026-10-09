@@ -164,10 +164,13 @@ Always confirm correctness before trusting any timing:
 pnpm verify:node
 ```
 
-This builds the library and runs `benchmark/verify-node.mjs`, which asserts that the GPU
-codec really ran on the GPU and that its output is byte-identical to the CPU codec across RGBA, RGB, and a partial block. It
-prints the adapter it ran on and exits non-zero on any mismatch. On an M2 Pro it
-reports `apple/apple-m2-pro (metal-3)` and passes 3/3.
+This builds the library and runs `benchmark/verify-node.mjs`. It checks that the GPU
+codec really ran on the GPU, that its output is byte-identical to the CPU codec's
+across RGBA, RGB and a partial block, and that every call frees every GPU buffer it
+creates. Then it runs 100 round trips of a 2048x2048 image through one codec, each
+with a different payload, and checks the same things. It prints the adapter it ran on
+and exits non-zero on any failure. On an M2 Pro it reports
+`apple/apple-m2-pro (metal-3)` and passes 4/4.
 
 ### Acquiring the device
 
@@ -198,7 +201,7 @@ Inject the returned device into the codec the same way any consumer would:
 
 ### Per-platform notes
 
-- **macOS (M2):** Metal. Verified — `pnpm verify:node` passes 3/3.
+- **macOS (M2):** Metal. Verified — `pnpm verify:node` passes 4/4.
 - **NVIDIA RTX:** Windows uses D3D12, Linux uses Vulkan. The prebuilt is bundled, so
   setup is the same `pnpm install`. If a machine exposes more than one backend, pin
   it — `getDawnDevice({ backend: 'd3d12' })` or `{ backend: 'vulkan' }` — and record
