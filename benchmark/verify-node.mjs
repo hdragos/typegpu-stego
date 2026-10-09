@@ -21,12 +21,12 @@ let passed = 0;
 let failed = 0;
 for (const [name, width, height, channels] of CASES) {
   const image = makeCarrierImage(width, height, channels);
-  const gpu = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
-  const cpu = new LsbCodec();
-  const backend = gpu.backendFor(image);
-  const encoded = await gpu.encode(image, payload);
-  const matchesCpu = equalBytes(encoded.data, (await cpu.encode(image, payload)).data);
-  const roundTrips = equalBytes(await gpu.decode(encoded), payload);
+  const gpuCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
+  const cpuCodec = new LsbCodec();
+  const backend = gpuCodec.backendFor(image);
+  const encoded = await gpuCodec.encode(image, payload);
+  const matchesCpu = equalBytes(encoded.data, (await cpuCodec.encode(image, payload)).data);
+  const roundTrips = equalBytes(await gpuCodec.decode(encoded), payload);
   // A fallback would pass both byte checks trivially, since the "GPU" output would be
   // the CPU's own. So a case only counts if it really ran on the GPU.
   const ok = backend === CodecBackend.GPU && matchesCpu && roundTrips;
@@ -38,6 +38,28 @@ for (const [name, width, height, channels] of CASES) {
   } else {
     failed++;
   }
+}
+
+// Many large calls through one codec: each call must free its buffers, and nothing
+// may go wrong after the first call.
+const STRESS_SIDE = 2048;
+const STRESS_ROUND_TRIPS = 100;
+const stressImage = makeCarrierImage(STRESS_SIDE, STRESS_SIDE, 4);
+const stressCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
+const stressStarted = performance.now();
+let stressOk = stressCodec.backendFor(stressImage) === CodecBackend.GPU;
+for (let roundTrip = 0; stressOk && roundTrip < STRESS_ROUND_TRIPS; roundTrip++) {
+  const encoded = await stressCodec.encode(stressImage, payload);
+  stressOk = equalBytes(await stressCodec.decode(encoded), payload);
+}
+const stressSeconds = ((performance.now() - stressStarted) / 1000).toFixed(1);
+console.log(
+  `  ${stressOk ? 'PASS' : 'FAIL'}  ${STRESS_ROUND_TRIPS} round trips of ${STRESS_SIDE}x${STRESS_SIDE} RGBA through one codec (${stressSeconds} s)`,
+);
+if (stressOk) {
+  passed++;
+} else {
+  failed++;
 }
 
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);

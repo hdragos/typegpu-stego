@@ -2,8 +2,8 @@
 
 When the GPU backend first ran, it was 5 to 23 times slower than the CPU at every
 carrier size. These benchmarks track that gap (#18), and tell us from which carrier
-size the GPU is worth using. Since #23, on an M2 Pro, the GPU is about even with the
-CPU at 1 MiB and faster above that.
+size the GPU is worth using. Since #23 and #27, on an M2 Pro, the GPU is about even
+with the CPU at 512 KiB and faster above that.
 
 Two things are measured: speed and memory. Each is described below: what it
 measures, why we measure it, and how. The results are read by people, in a Markdown
@@ -23,8 +23,8 @@ carrier from which the GPU is faster at every larger size, which is the value
 
 **Why.** It shows from which carrier size switching to the GPU pays off, and whether
 a change to the GPU path made it faster. On an M2 Pro, with default settings, the GPU
-is about even with the CPU at 1 MiB, the largest size in the quick profile, and about
-twice as fast at 4 MiB, the largest in the full profile.
+is about as fast as the CPU at 512 KiB, and about 1.5 times as fast at 1 MiB, the
+largest size in the quick profile.
 
 **How.** Each case first runs once on both backends, to check that the GPU output
 matches the CPU's byte for byte. Then come 2 untimed warm-up rounds and 7 timed
@@ -40,9 +40,9 @@ the carrier's size: 1.0 means the call allocated about one copy of the image.
 **Why.** It shows where the GPU path's time goes. Before #23, the GPU path allocated
 the equivalent of 36 to 47 copies of the carrier per encode, and 22 to 31 per decode,
 all in JavaScript, converting the image between typed arrays and plain arrays of
-numbers. That conversion was most of its cost. Since #23 it allocates 3 to 11 copies
-per encode and 1.5 to 8 per decode. The CPU path allocates about one copy per encode,
-and a tenth of one per decode, which only allocates the payload.
+numbers. That conversion was most of its cost. Since #23 and #27 it allocates 2 to 3
+copies per encode and 1 to 2 per decode. The CPU path allocates about one copy per
+encode, and a tenth of one per decode, which only allocates the payload.
 
 **How.** Before each measurement, garbage is collected until memory stops changing:
 `gc()` returns before typed-array memory is actually released, so measuring too early

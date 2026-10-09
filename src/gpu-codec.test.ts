@@ -3,8 +3,11 @@ import { StegoError } from './codec';
 import {
   CodecBackend,
   GpuBackendError,
+  Operation,
   packBytesToWords,
   copyMappedBytes,
+  withCallBuffers,
+  withErrorScope,
   workgroupCountFor,
 } from './gpu-codec';
 
@@ -110,5 +113,105 @@ describe('dispatch sizing', () => {
     expect(workgroupCountFor(defaultDevice, rgbaBlocks(512))).toBe(4096); // was fine
     expect(workgroupCountFor(defaultDevice, rgbaBlocks(2048))).toBe(65535); // was 65,536 -> rejected
     expect(workgroupCountFor(defaultDevice, 3840 * 2160)).toBe(65535); // 4K: was 129,600 -> rejected
+  });
+});
+
+describe('withCallBuffers', () => {
+  // Stand-ins for TypeGPU buffers: all the helper needs is destroy().
+  const makeBuffer = () => {
+    const buffer = {
+      destroyed: false,
+      destroy: () => {
+        buffer.destroyed = true;
+      },
+    };
+    return buffer;
+  };
+
+  it('destroys tracked buffers once the work has finished, and returns its result', async () => {
+    const buffers = [makeBuffer(), makeBuffer()];
+    const result = await withCallBuffers(async (track) => {
+      for (const buffer of buffers) {
+        track(buffer);
+      }
+      // Stands in for waiting on the GPU, which still needs the buffers afterwards.
+      await Promise.resolve();
+      expect(buffers.map((buffer) => buffer.destroyed)).toEqual([false, false]);
+      return 'done';
+    });
+    expect(result).toBe('done');
+    expect(buffers.map((buffer) => buffer.destroyed)).toEqual([true, true]);
+  });
+
+  it('destroys every tracked buffer when the work throws', async () => {
+    const created = makeBuffer();
+    const call = withCallBuffers(async (track) => {
+      track(created);
+      throw new Error('dispatch failed');
+    });
+    await expect(call).rejects.toThrow('dispatch failed');
+    expect(created.destroyed).toBe(true);
+  });
+
+  it("destroys only its own call's buffers when calls overlap", async () => {
+    const first = makeBuffer();
+    const second = makeBuffer();
+    let finishSecond: () => void = () => undefined;
+    const secondCall = withCallBuffers(async (track) => {
+      track(second);
+      await new Promise<void>((resolve) => {
+        finishSecond = () => resolve();
+      });
+    });
+    await withCallBuffers(async (track) => {
+      track(first);
+    });
+    expect([first.destroyed, second.destroyed]).toEqual([true, false]);
+    finishSecond();
+    await secondCall;
+    expect(second.destroyed).toBe(true);
+  });
+});
+
+describe('withErrorScope', () => {
+  // A stand-in for the two GPUDevice methods the helper uses, recording each call.
+  // The work in each test records itself too, so `calls` shows what ran inside the scope.
+  const deviceReporting = (error: { message: string } | null) => {
+    const calls: string[] = [];
+    const device = {
+      pushErrorScope: (filter: string) => calls.push(`push ${filter}`),
+      popErrorScope: async () => {
+        calls.push('pop');
+        return error;
+      },
+    } as unknown as GPUDevice;
+    return { device, calls };
+  };
+
+  it('runs the work inside a validation scope, closes it, and returns the result', async () => {
+    const { device, calls } = deviceReporting(null);
+    const result = await withErrorScope(device, Operation.ENCODE, async () => {
+      calls.push('work');
+      return 42;
+    });
+    expect(result).toBe(42);
+    expect(calls).toEqual(['push validation', 'work', 'pop']);
+  });
+
+  it('turns an error the device reports into a GpuBackendError', async () => {
+    const { device } = deviceReporting({ message: 'invalid buffer' });
+    const call = withErrorScope(device, Operation.DECODE, async () => 0);
+    await expect(call).rejects.toBeInstanceOf(GpuBackendError);
+    await expect(call).rejects.toThrow('GPU validation error during decode: invalid buffer');
+  });
+
+  it('closes the scope and rethrows when the work itself throws', async () => {
+    const { device, calls } = deviceReporting(null);
+    const call = withErrorScope(device, Operation.ENCODE, async () => {
+      calls.push('work');
+      throw new Error('map failed');
+    });
+    await expect(call).rejects.toThrow('map failed');
+    expect(calls).toEqual(['push validation', 'work', 'pop']);
   });
 });
