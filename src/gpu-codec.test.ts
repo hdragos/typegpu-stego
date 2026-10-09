@@ -214,4 +214,85 @@ describe('withErrorScope', () => {
     await expect(call).rejects.toThrow('map failed');
     expect(calls).toEqual(['push validation', 'work', 'pop']);
   });
+
+  it('closes the scope and rethrows when the work throws before returning', async () => {
+    const { device, calls } = deviceReporting(null);
+    const call = withErrorScope(device, Operation.ENCODE, () => {
+      calls.push('work');
+      throw new Error('dispatch failed');
+    });
+    await expect(call).rejects.toThrow('dispatch failed');
+    expect(calls).toEqual(['push validation', 'work', 'pop']);
+  });
+
+  // A stand-in device that keeps a real stack of error scopes, as WebGPU does. A command
+  // that fails reports to the newest open scope or, with none open, to `uncaptured`,
+  // like WebGPU's uncapturederror event.
+  const deviceWithScopeStack = () => {
+    const scopes: string[][] = [];
+    const uncaptured: string[] = [];
+    const device = {
+      pushErrorScope: () => scopes.push([]),
+      popErrorScope: async () => {
+        const errors = scopes.pop();
+        if (errors === undefined) {
+          throw new Error('no error scope to pop');
+        }
+        const [first] = errors;
+        return first === undefined ? null : { message: first };
+      },
+    } as unknown as GPUDevice;
+    const failCommand = (message: string) => {
+      const newest = scopes.at(-1);
+      if (newest === undefined) {
+        uncaptured.push(message);
+      } else {
+        newest.push(message);
+      }
+    };
+    return { device, failCommand, uncaptured };
+  };
+
+  it("keeps overlapping calls' errors apart", async () => {
+    const { device, failCommand } = deviceWithScopeStack();
+    let finishFirst: () => void = () => undefined;
+    let finishSecond: () => void = () => undefined;
+    // The first call succeeds. The second starts while the first is waiting, issues a
+    // command the device rejects, and finishes last.
+    const first = withErrorScope(
+      device,
+      Operation.ENCODE,
+      () =>
+        new Promise<string>((resolve) => {
+          finishFirst = () => resolve('first');
+        }),
+    );
+    const second = withErrorScope(device, Operation.DECODE, () => {
+      failCommand('invalid buffer');
+      return new Promise<string>((resolve) => {
+        finishSecond = () => resolve('second');
+      });
+    });
+    finishFirst();
+    await expect(first).resolves.toBe('first');
+    finishSecond();
+    await expect(second).rejects.toThrow('GPU validation error during decode: invalid buffer');
+  });
+
+  it("doesn't catch errors from other GPU work issued while it waits", async () => {
+    const { device, failCommand, uncaptured } = deviceWithScopeStack();
+    let finish: () => void = () => undefined;
+    const call = withErrorScope(
+      device,
+      Operation.ENCODE,
+      () =>
+        new Promise<number>((resolve) => {
+          finish = () => resolve(42);
+        }),
+    );
+    failCommand("the app's own error");
+    finish();
+    await expect(call).resolves.toBe(42);
+    expect(uncaptured).toEqual(["the app's own error"]);
+  });
 });

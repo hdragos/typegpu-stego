@@ -37,6 +37,7 @@ column.
 | block            | A run of words that exactly one worker writes, sized so that words and pixels line up.   | `blockSizing`, `decodeBlockSizing`        |
 | upload, readback | Copying data to the GPU, and copying results back.                                       | `readBytes` for readback                  |
 | staging buffer   | A buffer JavaScript is allowed to read. Results are copied into it for readback.         | `readBytes`                               |
+| error scope      | Collects the errors from a group of GPU commands, which the device reports later.        | `withErrorScope`                          |
 
 ## Verifying the GPU path
 

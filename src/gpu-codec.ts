@@ -85,8 +85,12 @@ export function copyMappedBytes(mapped: ArrayBuffer, byteLength: number): Uint8A
  * TypeGPU's `read()` decodes a buffer into a plain array of numbers one element at a
  * time, which for a whole image costs far more than the transfer itself. Copying the
  * raw bytes into a mappable staging buffer and taking them out in one go avoids that.
+ *
+ * It isn't `async` on purpose. It issues every GPU command, the copy and the request
+ * to map the staging buffer, before it returns, and only the promise it returns
+ * waits. That lets {@link withErrorScope} close its scope before anything waits.
  */
-export async function readBytes(
+export function readBytes(
   device: GPUDevice,
   buffer: GPUBuffer,
   byteLength: number,
@@ -100,7 +104,23 @@ export async function readBytes(
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
     device.queue.submit([encoder.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
+    return copyOutOnceMapped(staging, staging.mapAsync(GPUMapMode.READ), byteLength);
+  } catch (failure) {
+    // Only a command that throws straight away lands here. Nothing will wait on the
+    // staging buffer then, so it's freed now.
+    staging.destroy();
+    throw failure;
+  }
+}
+
+/** Wait until `staging` is mapped, copy its first `byteLength` bytes out, then destroy it. */
+async function copyOutOnceMapped(
+  staging: GPUBuffer,
+  mapped: Promise<void>,
+  byteLength: number,
+): Promise<Uint8Array> {
+  try {
+    await mapped;
     return copyMappedBytes(staging.getMappedRange(), byteLength);
   } finally {
     staging.destroy();
@@ -156,28 +176,45 @@ export type Operation = (typeof Operation)[keyof typeof Operation];
 const ERROR_FILTER: GPUErrorFilter = 'validation';
 
 /**
- * Run GPU work inside an error scope, and throw a {@link GpuBackendError} if the
- * device reports an error. The scope is closed even when the work throws, so a
- * failed call can't leave it open to catch the next call's errors.
+ * Run one call's GPU work inside an error scope, and throw a {@link GpuBackendError}
+ * naming `operation` if the device reports an error.
+ *
+ * Most GPU errors don't throw where they happen: the device reports them later, to the
+ * newest open error scope. A device has one stack of scopes, shared by everything that
+ * uses it, and closing a scope removes the newest one. So this scope opens and closes
+ * in one synchronous step. `startWork` must issue every GPU command before it returns,
+ * and return a promise for the result, as {@link readBytes} does. The scope closes
+ * straight after, and only then does anything wait. Nothing else can run in between,
+ * so calls that overlap can't close each other's scopes, and errors from other GPU
+ * work on the device never land in this one.
  */
 export async function withErrorScope<T>(
   device: GPUDevice,
   operation: Operation,
-  work: () => Promise<T>,
+  startWork: () => Promise<T>,
 ): Promise<T> {
   device.pushErrorScope(ERROR_FILTER);
-  let result: T;
+  let work: Promise<T>;
   try {
-    result = await work();
+    work = startWork();
   } catch (failure) {
-    await device.popErrorScope();
-    throw failure;
+    work = Promise.reject(failure);
   }
-  const error = await device.popErrorScope();
-  if (error) {
-    throw new GpuBackendError(`GPU validation error during ${operation}: ${error.message}`);
+  const scope = device.popErrorScope();
+  // Wait for both, so that neither can fail with nothing listening.
+  const [workOutcome, scopeOutcome] = await Promise.allSettled([work, scope]);
+  if (workOutcome.status === 'rejected') {
+    throw workOutcome.reason;
   }
-  return result;
+  if (scopeOutcome.status === 'rejected') {
+    throw scopeOutcome.reason;
+  }
+  if (scopeOutcome.value) {
+    throw new GpuBackendError(
+      `GPU validation error during ${operation}: ${scopeOutcome.value.message}`,
+    );
+  }
+  return workOutcome.value;
 }
 
 // ---------------------------------------------------------------------------

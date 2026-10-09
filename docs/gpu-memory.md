@@ -47,6 +47,22 @@ the buffers, then submits the compute pass. `readBytes` then submits the copy to
 the staging buffer. The GPU runs them in order, and JavaScript first waits at
 step 5.
 
+## Catching GPU errors
+
+Most GPU mistakes don't throw where they happen. The device checks each command
+later, and reports a problem to the newest open **error scope**. So a call opens a
+scope, issues its commands and closes it, and closing it reports the first error.
+`withErrorScope` in `src/gpu-codec.ts` does this, and turns the error into a
+`GpuBackendError`.
+
+A device has one stack of scopes, shared by every call and by any other code using
+the device, and closing a scope removes the newest one. If a call waited for its
+result before closing its scope, another call could open a scope in the meantime,
+and each would close the other's. So the scope opens and closes in one synchronous
+step: launching the kernel and `readBytes` issue every command before anything
+waits. Nothing else can run in between, so overlapping calls keep their errors
+apart, and errors from other GPU work never land in a call's scope.
+
 ## How much memory one call takes
 
 At the end of an encode, six image-sized areas exist at once:
@@ -72,7 +88,9 @@ the card.
 
 Every buffer a call creates is destroyed when the call ends, whether it succeeds or
 throws; `withCallBuffers` in `src/gpu-codec.ts` takes care of that. The staging buffer
-goes even sooner, as soon as `readBytes` has copied the bytes out.
+goes even sooner, as soon as `readBytes` has copied the bytes out. `pnpm verify:node`
+checks this: it counts the GPU buffers that are alive, and fails if a call leaves
+one behind.
 
 What lives on is built once per codec: the TypeGPU root for its device, and the two
 compute pipelines. TypeGPU compiles each pipeline the first time it runs, so only a

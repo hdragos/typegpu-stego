@@ -1,7 +1,8 @@
 // Headless proof that the GPU backend runs correctly in Node via Dawn: GPU output
-// must be byte-identical to the CPU codec. Run with `pnpm verify:node`, which
-// builds first so the TGSL kernels carry their compiled metadata (importing src/
-// directly would skip the unplugin-typegpu transform and the kernels would fail).
+// must be byte-identical to the CPU codec, and every call must free the GPU buffers
+// it creates. Run with `pnpm verify:node`, which builds first so the TGSL kernels
+// carry their compiled metadata (importing src/ directly would skip the
+// unplugin-typegpu transform and the kernels would fail).
 
 import { getDawnDevice, releaseDawnDevice, formatIdentity } from './device.mjs';
 import { makeCarrierImage, equalBytes } from './fixtures.mjs';
@@ -17,6 +18,27 @@ const CASES = [
 const { device, identity } = await getDawnDevice();
 console.log('adapter:', formatIdentity(identity));
 
+// Count the GPU buffers that are alive, by wrapping the device's createBuffer and each
+// new buffer's destroy. TypeGPU creates its buffers through the same device, so every
+// buffer a call makes is counted, and a call that frees them all leaves the count as
+// it found it.
+let liveBuffers = 0;
+const createBuffer = device.createBuffer.bind(device);
+device.createBuffer = (descriptor) => {
+  const buffer = createBuffer(descriptor);
+  const destroy = buffer.destroy.bind(buffer);
+  let destroyed = false;
+  buffer.destroy = () => {
+    if (!destroyed) {
+      destroyed = true;
+      liveBuffers--;
+    }
+    destroy();
+  };
+  liveBuffers++;
+  return buffer;
+};
+
 let passed = 0;
 let failed = 0;
 for (const [name, width, height, channels] of CASES) {
@@ -24,14 +46,16 @@ for (const [name, width, height, channels] of CASES) {
   const gpuCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
   const cpuCodec = new LsbCodec();
   const backend = gpuCodec.backendFor(image);
+  const buffersBefore = liveBuffers;
   const encoded = await gpuCodec.encode(image, payload);
-  const matchesCpu = equalBytes(encoded.data, (await cpuCodec.encode(image, payload)).data);
   const roundTrips = equalBytes(await gpuCodec.decode(encoded), payload);
+  const freesBuffers = liveBuffers === buffersBefore;
+  const matchesCpu = equalBytes(encoded.data, (await cpuCodec.encode(image, payload)).data);
   // A fallback would pass both byte checks trivially, since the "GPU" output would be
   // the CPU's own. So a case only counts if it really ran on the GPU.
-  const ok = backend === CodecBackend.GPU && matchesCpu && roundTrips;
+  const ok = backend === CodecBackend.GPU && matchesCpu && roundTrips && freesBuffers;
   console.log(
-    `  ${ok ? 'PASS' : 'FAIL'}  ${name}  (backend=${backend}, encode==CPU=${matchesCpu}, round-trip=${roundTrips})`,
+    `  ${ok ? 'PASS' : 'FAIL'}  ${name}  (backend=${backend}, encode==CPU=${matchesCpu}, round-trip=${roundTrips}, buffers freed=${freesBuffers})`,
   );
   if (ok) {
     passed++;
@@ -40,23 +64,52 @@ for (const [name, width, height, channels] of CASES) {
   }
 }
 
-// Many large calls through one codec: each call must free its buffers, and nothing
-// may go wrong after the first call.
+// Many large calls through one codec. Each round trip hides a different payload, so a
+// call that reused state from an earlier one would decode the wrong bytes. Each must
+// also free every GPU buffer it creates, and every tenth encode must match the CPU's.
 const STRESS_SIDE = 2048;
 const STRESS_ROUND_TRIPS = 100;
+const STRESS_CPU_CHECK_EVERY = 10;
 const stressImage = makeCarrierImage(STRESS_SIDE, STRESS_SIDE, 4);
 const stressCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
+const stressCpuCodec = new LsbCodec();
+
+/** A different payload for each round trip: 1 byte to 64 KiB, with different contents. */
+function stressPayload(roundTrip) {
+  const bytes = new Uint8Array(1 + ((roundTrip * 7919) % 65536));
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = (i * 131 + roundTrip * 17) & 0xff;
+  }
+  return bytes;
+}
+
 const stressStarted = performance.now();
-let stressOk = stressCodec.backendFor(stressImage) === CodecBackend.GPU;
-for (let roundTrip = 0; stressOk && roundTrip < STRESS_ROUND_TRIPS; roundTrip++) {
-  const encoded = await stressCodec.encode(stressImage, payload);
-  stressOk = equalBytes(await stressCodec.decode(encoded), payload);
+let stressFailure =
+  stressCodec.backendFor(stressImage) === CodecBackend.GPU ? null : 'fell back to the CPU';
+for (let roundTrip = 0; stressFailure === null && roundTrip < STRESS_ROUND_TRIPS; roundTrip++) {
+  const roundTripPayload = stressPayload(roundTrip);
+  const buffersBefore = liveBuffers;
+  const encoded = await stressCodec.encode(stressImage, roundTripPayload);
+  const decoded = await stressCodec.decode(encoded);
+  if (liveBuffers !== buffersBefore) {
+    stressFailure = `round trip ${roundTrip} didn't free ${liveBuffers - buffersBefore} of its GPU buffers`;
+  } else if (!equalBytes(decoded, roundTripPayload)) {
+    stressFailure = `round trip ${roundTrip} decoded the wrong payload`;
+  } else if (
+    roundTrip % STRESS_CPU_CHECK_EVERY === 0 &&
+    !equalBytes(encoded.data, (await stressCpuCodec.encode(stressImage, roundTripPayload)).data)
+  ) {
+    stressFailure = `round trip ${roundTrip} encoded differently from the CPU`;
+  }
 }
 const stressSeconds = ((performance.now() - stressStarted) / 1000).toFixed(1);
+const stressName = `${STRESS_ROUND_TRIPS} round trips of ${STRESS_SIDE}x${STRESS_SIDE} RGBA through one codec`;
 console.log(
-  `  ${stressOk ? 'PASS' : 'FAIL'}  ${STRESS_ROUND_TRIPS} round trips of ${STRESS_SIDE}x${STRESS_SIDE} RGBA through one codec (${stressSeconds} s)`,
+  stressFailure === null
+    ? `  PASS  ${stressName} (${stressSeconds} s)`
+    : `  FAIL  ${stressName}: ${stressFailure}`,
 );
-if (stressOk) {
+if (stressFailure === null) {
   passed++;
 } else {
   failed++;
