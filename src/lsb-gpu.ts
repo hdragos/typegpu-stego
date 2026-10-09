@@ -28,8 +28,9 @@
  * literals, and — being plain functions — can be exercised from Node. See issue #5.
  *
  * What any GPU codec needs, whatever its algorithm — the backend names, the GPU
- * error, moving bytes to and from the GPU, and dispatch sizing — lives in
- * `gpu-codec.ts`. This module keeps only what is specific to LSB.
+ * error, moving bytes to and from the GPU, freeing a call's buffers and catching its
+ * errors, and dispatch sizing — lives in `gpu-codec.ts`. This module keeps only what
+ * is specific to LSB.
  */
 import * as gpuData from 'typegpu/data';
 import tgpu, { type TgpuComputePipeline, type TgpuRoot } from 'typegpu';
@@ -496,8 +497,9 @@ const decodeKernel = tgpu['~unstable'].computeFn({
 /**
  * What a codec builds once and keeps, instead of rebuilding on every call: a TypeGPU
  * root for its device, and the two compute pipelines. TypeGPU compiles a pipeline the
- * first time it runs and reuses the result after that, so only the first call pays to
- * compile the kernels.
+ * first time it runs and reuses the result after that. So a codec's first GPU encode
+ * compiles the embed kernel, its first GPU decode compiles the extract kernel, and
+ * later calls compile nothing.
  */
 interface LsbPipelines {
   readonly root: TgpuRoot;
@@ -705,12 +707,13 @@ export class GpuLsbCodec implements StegoCodec {
     this.cpu = new LsbCodec(options);
     this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
     this.framing = options.framing ?? Framing.FULL;
-    this.pipelines = device === null ? null : buildLsbPipelines(device);
     const minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
     if (!Number.isFinite(minGpuBytes) || minGpuBytes < 0) {
       throw new RangeError(`minGpuBytes must be a non-negative finite number, got ${minGpuBytes}`);
     }
     this.minGpuBytes = minGpuBytes;
+    // Last, so the GPU objects are only built once every option is known to be valid.
+    this.pipelines = device === null ? null : buildLsbPipelines(device);
   }
 
   /** Whether a GPU device was acquired for this codec. */

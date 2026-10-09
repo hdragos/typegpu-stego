@@ -3,7 +3,7 @@
 When the GPU backend first ran, it was 5 to 23 times slower than the CPU at every
 carrier size. These benchmarks track that gap (#18), and tell us from which carrier
 size the GPU is worth using. Since #23 and #27, on an M2 Pro, the GPU is about even
-with the CPU at 512 KiB and faster above that.
+with the CPU at 512 KiB and faster above that, once a codec has compiled its kernels.
 
 Two things are measured: speed and memory. Each is described below: what it
 measures, why we measure it, and how. The results are read by people, in a Markdown
@@ -27,10 +27,13 @@ is about as fast as the CPU at 512 KiB, and about 1.5 times as fast at 1 MiB, th
 largest size in the quick profile.
 
 **How.** Each case first runs once on both backends, to check that the GPU output
-matches the CPU's byte for byte. Then come 2 untimed warm-up rounds and 7 timed
-rounds. Within each round the CPU and GPU calls alternate, so a change in the
-machine's speed (heat, background work) affects both equally. The median of the 7 is
-kept, because a single garbage-collection pause would skew an average.
+matches the CPU's byte for byte. That run also compiles the GPU kernel, so the
+timings are for a codec that has already run once: a codec's first GPU encode and
+first GPU decode each take longer, because they compile their kernel. Then come 2
+untimed warm-up rounds and 7 timed rounds. Within each round the CPU and GPU calls
+alternate, so a change in the machine's speed (heat, background work) affects both
+equally. The median of the 7 is kept, because a single garbage-collection pause
+would skew an average.
 
 ### Memory
 

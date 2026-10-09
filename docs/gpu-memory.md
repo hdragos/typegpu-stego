@@ -93,8 +93,9 @@ checks this: it counts the GPU buffers that are alive, and fails if a call leave
 one behind.
 
 What lives on is built once per codec: the TypeGPU root for its device, and the two
-compute pipelines. TypeGPU compiles each pipeline the first time it runs, so only a
-codec's first GPU call pays to compile the kernels.
+compute pipelines. TypeGPU compiles each pipeline the first time it runs: a codec's
+first GPU encode compiles the embed kernel, and its first GPU decode compiles the
+extract kernel. Later calls reuse them.
 
 ## Decode is the same trip, smaller
 

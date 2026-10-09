@@ -31,6 +31,11 @@ function makeImage(width: number, height: number, channels: ChannelCount): Pixel
 /**
  * A stand-in device. Node has no WebGPU, so this only exercises the "a device is
  * present" branch of backend selection — never an actual dispatch.
+ *
+ * A codec builds its TypeGPU root and pipelines when it's created. That works with
+ * this stand-in only because TypeGPU 0.11.9 doesn't use the device until the first
+ * GPU call. If an upgrade changes that, these tests fail with errors from TypeGPU
+ * rather than from backend selection.
  */
 const deviceWithStorageLimit = (maxStorageBufferBindingSize: number) =>
   ({ label: 'fake-test-device', limits: { maxStorageBufferBindingSize } }) as unknown as GPUDevice;

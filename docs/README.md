@@ -28,11 +28,13 @@ column.
 | plan             | The slots of one pixel, in order. Every pixel uses the same plan.                        | `EmbedPlan`, `flattenPlan`                |
 | kernel           | A function that runs on the GPU. Also called a shader.                                   | —                                         |
 | embed, extract   | The two kernels. `encode` runs the embed kernel, and `decode` runs the extract kernel.   | `encodeKernel`, `decodeKernel`            |
+| pipeline         | A kernel compiled for the GPU, ready to run. A codec builds its pipelines once.          | `encodePipeline`, `decodePipeline`        |
 | worker           | One run of a kernel. WebGPU calls it an invocation.                                      | its index is `input.gid.x`                |
 | workgroup        | A fixed-size batch of workers, launched together. Ours hold 64.                          | `WORKGROUP_SIZE`                          |
 | dispatch         | One launch of a kernel, over a number of workgroups.                                     | `dispatchWorkgroups`, `workgroupCountFor` |
 | lane             | A hardware thread. Lanes run in small groups that execute the same instruction together. | —                                         |
 | buffer           | A block of GPU memory.                                                                   | `createBuffer`                            |
+| root             | TypeGPU's handle on a GPU device. Buffers and pipelines are created from it.             | `tgpu.initFromDevice`                     |
 | word             | 32 bits (4 bytes). Our kernels read and write buffers a word at a time.                  | `u32`, `BYTES_PER_WORD`                   |
 | block            | A run of words that exactly one worker writes, sized so that words and pixels line up.   | `blockSizing`, `decodeBlockSizing`        |
 | upload, readback | Copying data to the GPU, and copying results back.                                       | `readBytes` for readback                  |
