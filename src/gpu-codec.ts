@@ -36,15 +36,17 @@ export type CodecBackend = (typeof CodecBackend)[keyof typeof CodecBackend];
 
 /**
  * Thrown when the GPU backend fails to run an encode or decode — the device rejects
- * the shader, a buffer, or the compute pass. Part of the {@link StegoError} hierarchy
- * so callers can catch it distinctly rather than as a bare `Error`; the message
- * carries the underlying GPU error. A GPU failure surfaces here rather than silently
- * falling back to the CPU — automatic fallback happens only at device acquisition and
- * the size threshold, never partway through a call.
+ * the shader, a buffer, or the compute pass, or the device is lost during the call.
+ * Part of the {@link StegoError} hierarchy so callers can catch it distinctly rather
+ * than as a bare `Error`; the message carries the underlying GPU error, and `cause`
+ * the original exception when there is one. A GPU failure surfaces here rather than
+ * silently falling back to the CPU — automatic fallback happens only when there's no
+ * device, at the size threshold, and for calls made after the device is lost, never
+ * partway through a call.
  */
 export class GpuBackendError extends StegoError {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'GpuBackendError';
   }
 }
@@ -177,7 +179,7 @@ const ERROR_FILTER: GPUErrorFilter = 'validation';
 
 /**
  * Run one call's GPU work inside an error scope, and throw a {@link GpuBackendError}
- * naming `operation` if the device reports an error.
+ * naming `operation` if the device reports an error or the work fails.
  *
  * Most GPU errors don't throw where they happen: the device reports them later, to the
  * newest open error scope. A device has one stack of scopes, shared by everything that
@@ -203,16 +205,19 @@ export async function withErrorScope<T>(
   const scope = device.popErrorScope();
   // Wait for both, so that neither can fail with nothing listening.
   const [workOutcome, scopeOutcome] = await Promise.allSettled([work, scope]);
+  const withCause = workOutcome.status === 'rejected' ? { cause: workOutcome.reason } : undefined;
+  // An error the device reported is the root cause, even when the work failed too.
+  if (scopeOutcome.status === 'fulfilled' && scopeOutcome.value) {
+    throw new GpuBackendError(
+      `GPU validation error during ${operation}: ${scopeOutcome.value.message}`,
+      withCause,
+    );
+  }
   if (workOutcome.status === 'rejected') {
-    throw workOutcome.reason;
+    throw new GpuBackendError(`GPU ${operation} failed: ${workOutcome.reason}`, withCause);
   }
   if (scopeOutcome.status === 'rejected') {
     throw scopeOutcome.reason;
-  }
-  if (scopeOutcome.value) {
-    throw new GpuBackendError(
-      `GPU validation error during ${operation}: ${scopeOutcome.value.message}`,
-    );
   }
   return workOutcome.value;
 }

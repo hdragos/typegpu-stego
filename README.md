@@ -77,6 +77,10 @@ environment branching.
 `null`_, where `null` simply means "use the CPU". A missing or unavailable GPU is
 never an error.
 
+If the device is lost later, for example after a driver reset or sleep, the codec runs
+every later call on the CPU, and `hasGpu` turns false. A call that's running at that
+moment fails with a `GpuBackendError`, so retry it.
+
 ### Detection utilities
 
 ```ts

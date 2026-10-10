@@ -36,9 +36,18 @@ function makeImage(width: number, height: number, channels: ChannelCount): Pixel
  * this stand-in only because TypeGPU 0.11.9 doesn't use the device until the first
  * GPU call. If an upgrade changes that, these tests fail with errors from TypeGPU
  * rather than from backend selection.
+ *
+ * Unless a test passes its own `lost` promise, the device is never lost.
  */
-const deviceWithStorageLimit = (maxStorageBufferBindingSize: number) =>
-  ({ label: 'fake-test-device', limits: { maxStorageBufferBindingSize } }) as unknown as GPUDevice;
+const deviceWithStorageLimit = (
+  maxStorageBufferBindingSize: number,
+  lost: Promise<unknown> = new Promise(() => undefined),
+) =>
+  ({
+    label: 'fake-test-device',
+    limits: { maxStorageBufferBindingSize },
+    lost,
+  }) as unknown as GPUDevice;
 
 // WebGPU's default storage-buffer binding limit; comfortably above every test image.
 const fakeDevice = deviceWithStorageLimit(128 * 1024 * 1024);
@@ -315,5 +324,28 @@ describe('option validation', () => {
   it('accepts a valid minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
     expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
+  });
+});
+
+describe('GpuLsbCodec after its device is lost', () => {
+  it('runs every later call on the CPU, with the same output', async () => {
+    let loseDevice: () => void = () => undefined;
+    const lost = new Promise<void>((resolve) => {
+      loseDevice = () => resolve();
+    });
+    const codec = new GpuLsbCodec(
+      { minGpuBytes: 0 },
+      deviceWithStorageLimit(128 * 1024 * 1024, lost),
+    );
+    const image = makeImage(64, 64, 4);
+    expect(codec.backendFor(image)).toBe(CodecBackend.GPU);
+
+    loseDevice();
+    await lost;
+    expect(codec.hasGpu).toBe(false);
+    expect(codec.backendFor(image)).toBe(CodecBackend.CPU);
+    const encoded = await codec.encode(image, payload);
+    expect(encoded.data).toEqual((await new LsbCodec().encode(image, payload)).data);
+    expect(await codec.decode(encoded)).toEqual(payload);
   });
 });

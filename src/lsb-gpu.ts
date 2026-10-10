@@ -695,8 +695,11 @@ export class GpuLsbCodec implements StegoCodec {
   private readonly cpu: LsbCodec;
   private readonly plan: EmbedPlan;
   private readonly framing: Framing;
-  /** The root and pipelines for the device, built once; null when there's no device. */
-  private readonly pipelines: LsbPipelines | null;
+  /**
+   * The root and pipelines for the device, built once. Null when there's no device, and
+   * from the moment the device is lost.
+   */
+  private pipelines: LsbPipelines | null;
   private readonly minGpuBytes: number;
 
   constructor(options: GpuLsbOptions, device: GPUDevice | null) {
@@ -714,9 +717,21 @@ export class GpuLsbCodec implements StegoCodec {
     this.minGpuBytes = minGpuBytes;
     // Last, so the GPU objects are only built once every option is known to be valid.
     this.pipelines = device === null ? null : buildLsbPipelines(device);
+    if (device !== null) {
+      // A lost device never comes back, so from then on every call runs on the CPU. The
+      // device keeps this handler until it's lost, so the handler only holds the codec
+      // weakly: a codec nobody uses any more can still be freed.
+      const codec = new WeakRef(this);
+      void device.lost.then(() => {
+        const lostCodec = codec.deref();
+        if (lostCodec !== undefined) {
+          lostCodec.pipelines = null;
+        }
+      });
+    }
   }
 
-  /** Whether a GPU device was acquired for this codec. */
+  /** Whether this codec can use the GPU: it has a device, and the device isn't lost. */
   get hasGpu(): boolean {
     return this.pipelines !== null;
   }

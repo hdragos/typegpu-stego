@@ -53,7 +53,8 @@ Most GPU mistakes don't throw where they happen. The device checks each command
 later, and reports a problem to the newest open **error scope**. So a call opens a
 scope, issues its commands and closes it, and closing it reports the first error.
 `withErrorScope` in `src/gpu-codec.ts` does this, and turns the error into a
-`GpuBackendError`.
+`GpuBackendError`. If the work itself fails, for example because the device was
+lost, that becomes a `GpuBackendError` too, with the original error as its `cause`.
 
 A device has one stack of scopes, shared by every call and by any other code using
 the device, and closing a scope removes the newest one. If a call waited for its

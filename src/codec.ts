@@ -67,8 +67,8 @@ export interface StegoCodec extends Encoder, Decoder {}
  * pixel-buffer module depend on this one). Catch those separately if needed.
  */
 export class StegoError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'StegoError';
   }
 }
