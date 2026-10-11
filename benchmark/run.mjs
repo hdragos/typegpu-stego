@@ -18,6 +18,7 @@ import { makeCarrierImage, makePayload, equalBytes } from './fixtures.mjs';
 import { measureSpeed, measureMemory } from './measure.mjs';
 import { findGpuFasterFrom, speedup } from './analysis.mjs';
 import { renderMarkdown } from './report.mjs';
+import { scriptArguments } from './cli.mjs';
 
 /** Bumped whenever the result shape changes, so a comparison can refuse stale files. */
 const SCHEMA_VERSION = 3;
@@ -29,11 +30,14 @@ const FailureReason = Object.freeze({
   CPU_MISMATCH: 'the CPU reference does not round-trip the payload',
 });
 
+/** The flags `pnpm benchmark` accepts, each followed by its value. */
+const Flag = Object.freeze({ PROFILE: '--profile', OUT: '--out' });
+
 function parseArguments(argv) {
   const options = { profile: Profile.QUICK, out: null };
   for (let index = 0; index < argv.length; index++) {
-    if (argv[index] === '--profile') options.profile = argv[++index];
-    else if (argv[index] === '--out') options.out = argv[++index];
+    if (argv[index] === Flag.PROFILE) options.profile = argv[++index];
+    else if (argv[index] === Flag.OUT) options.out = argv[++index];
   }
   options.out ??= `benchmark/results/${options.profile}.json`;
   return options;
@@ -137,7 +141,7 @@ async function main() {
     throw new Error('Run through `pnpm benchmark`: the memory benchmark needs --expose-gc.');
   }
 
-  const options = parseArguments(process.argv.slice(2).filter((arg) => arg !== '--'));
+  const options = parseArguments(scriptArguments());
   const cases = buildCases(options.profile);
   const { device, identity } = await getDawnDevice();
 

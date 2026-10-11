@@ -12,6 +12,7 @@
 
 import { readFileSync } from 'node:fs';
 import { compareRuns, Verdict } from './analysis.mjs';
+import { scriptArguments } from './cli.mjs';
 
 /** Process exit codes; see the table above. */
 const ExitCode = Object.freeze({ OK: 0, REGRESSED: 1, CANNOT_COMPARE: 2, INCOMPLETE: 3 });
@@ -58,8 +59,7 @@ function exitCodeFor(comparison) {
 }
 
 function main() {
-  // pnpm forwards the `--` separator into argv; drop it so the paths line up.
-  const [baselinePath, currentPath] = process.argv.slice(2).filter((arg) => arg !== '--');
+  const [baselinePath, currentPath] = scriptArguments();
   if (!baselinePath || !currentPath) {
     console.error('usage: compare.mjs <baseline.json> <current.json>');
     process.exitCode = ExitCode.CANNOT_COMPARE;

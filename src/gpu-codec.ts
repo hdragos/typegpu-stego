@@ -178,6 +178,15 @@ export type Operation = (typeof Operation)[keyof typeof Operation];
 const ERROR_FILTER: GPUErrorFilter = 'validation';
 
 /**
+ * How a promise settled, as `Promise.allSettled` reports it. Checked against
+ * `PromiseSettledResult`, so only the real values compile.
+ */
+const SettledStatus = {
+  FULFILLED: 'fulfilled',
+  REJECTED: 'rejected',
+} as const satisfies Record<string, PromiseSettledResult<unknown>['status']>;
+
+/**
  * Run one call's GPU work inside an error scope, and throw a {@link GpuBackendError}
  * naming `operation` if the device reports an error or the work fails.
  *
@@ -205,18 +214,19 @@ export async function withErrorScope<T>(
   const scope = device.popErrorScope();
   // Wait for both, so that neither can fail with nothing listening.
   const [workOutcome, scopeOutcome] = await Promise.allSettled([work, scope]);
-  const withCause = workOutcome.status === 'rejected' ? { cause: workOutcome.reason } : undefined;
+  const withCause =
+    workOutcome.status === SettledStatus.REJECTED ? { cause: workOutcome.reason } : undefined;
   // An error the device reported is the root cause, even when the work failed too.
-  if (scopeOutcome.status === 'fulfilled' && scopeOutcome.value) {
+  if (scopeOutcome.status === SettledStatus.FULFILLED && scopeOutcome.value) {
     throw new GpuBackendError(
       `GPU validation error during ${operation}: ${scopeOutcome.value.message}`,
       withCause,
     );
   }
-  if (workOutcome.status === 'rejected') {
+  if (workOutcome.status === SettledStatus.REJECTED) {
     throw new GpuBackendError(`GPU ${operation} failed: ${workOutcome.reason}`, withCause);
   }
-  if (scopeOutcome.status === 'rejected') {
+  if (scopeOutcome.status === SettledStatus.REJECTED) {
     throw scopeOutcome.reason;
   }
   return workOutcome.value;

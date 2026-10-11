@@ -27,6 +27,12 @@ possible revert back to plain-english
 - Any closed set of string values — _especially_ anything a consumer can pass or
   receive — is a named `as const` object map with a matching type, mirroring
   `Framing` and `GpuMode`. Never inline the raw literal in logic.
+- That includes values defined outside this repo: the platform's, such as
+  `Promise.allSettled`'s `'fulfilled'` and `'rejected'` or WebGPU's error filters, a
+  library's, and the command-line flags our scripts accept. Name them once, as
+  `SettledStatus`, `ERROR_FILTER` and the benchmark's `Flag` do, and compare against
+  the name. In `.mjs` scripts the map is an `Object.freeze` object. The one exception
+  is a `typeof` check, which compares against JavaScript's own type names.
 
 **Errors vs. sentinels**
 
