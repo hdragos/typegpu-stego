@@ -205,24 +205,37 @@ describe('withErrorScope', () => {
     await expect(call).rejects.toThrow('GPU validation error during decode: invalid buffer');
   });
 
-  it('closes the scope and rethrows when the work itself throws', async () => {
+  it('closes the scope and reports a failed work as a GpuBackendError', async () => {
     const { device, calls } = deviceReporting(null);
+    const failure = new Error('map failed');
     const call = withErrorScope(device, Operation.ENCODE, async () => {
       calls.push('work');
-      throw new Error('map failed');
+      throw failure;
     });
-    await expect(call).rejects.toThrow('map failed');
+    await expect(call).rejects.toBeInstanceOf(GpuBackendError);
+    await expect(call).rejects.toThrow('GPU encode failed: Error: map failed');
+    await expect(call).rejects.toHaveProperty('cause', failure);
     expect(calls).toEqual(['push validation', 'work', 'pop']);
   });
 
-  it('closes the scope and rethrows when the work throws before returning', async () => {
+  it('closes the scope and reports work that throws before returning', async () => {
     const { device, calls } = deviceReporting(null);
     const call = withErrorScope(device, Operation.ENCODE, () => {
       calls.push('work');
       throw new Error('dispatch failed');
     });
-    await expect(call).rejects.toThrow('dispatch failed');
+    await expect(call).rejects.toThrow('GPU encode failed: Error: dispatch failed');
     expect(calls).toEqual(['push validation', 'work', 'pop']);
+  });
+
+  it("reports the device's error when the work fails too, keeping the failure as the cause", async () => {
+    const { device } = deviceReporting({ message: 'invalid buffer' });
+    const failure = new Error('map failed');
+    const call = withErrorScope(device, Operation.DECODE, async () => {
+      throw failure;
+    });
+    await expect(call).rejects.toThrow('GPU validation error during decode: invalid buffer');
+    await expect(call).rejects.toHaveProperty('cause', failure);
   });
 
   // A stand-in device that keeps a real stack of error scopes, as WebGPU does. A command

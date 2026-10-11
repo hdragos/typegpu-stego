@@ -115,6 +115,24 @@ if (stressFailure === null) {
   failed++;
 }
 
+// Losing the device: destroying it resolves device.lost, and from then on the codec must
+// run every call on the CPU, with the same output. This comes last, since it ends the device.
+const lossImage = makeCarrierImage(256, 256, 4);
+const lossCodec = await createLsbCodec({ gpu: device, minGpuBytes: 0 });
+device.destroy();
+await device.lost;
+const lossEncoded = await lossCodec.encode(lossImage, payload);
+const lossOk =
+  !lossCodec.hasGpu &&
+  equalBytes(lossEncoded.data, (await new LsbCodec().encode(lossImage, payload)).data) &&
+  equalBytes(await lossCodec.decode(lossEncoded), payload);
+console.log(`  ${lossOk ? 'PASS' : 'FAIL'}  falls back to the CPU once the device is lost`);
+if (lossOk) {
+  passed++;
+} else {
+  failed++;
+}
+
 console.log(`\nRESULT: ${passed} passed, ${failed} failed`);
 
 // Release the GPU device rather than calling process.exit(): a live Dawn device
