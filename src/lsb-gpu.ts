@@ -78,13 +78,14 @@ export const DEFAULT_MIN_GPU_BYTES = 256 * 1024;
  *
  * Two ceilings, whichever is lower:
  *
- * 1. **`u32` uniforms.** `totalBits`, `totalBytes`, `numWords` and `blockCount`
- *    are `u32`. The tightest is `totalBits = storableBytes * 8`, and
- *    `storableBytes <= carrier bytes`, so a carrier at or beyond `2^32 / 8`
+ * 1. **`u32` uniforms.** `totalBits`, `numWords`, `blockCount` and the byte offsets
+ *    the kernels compute are `u32`. The tightest is `totalBits = storableBytes * 8`,
+ *    and `storableBytes <= carrier bytes`, so a carrier at or beyond `2^32 / 8`
  *    (512 MiB) would silently wrap `totalBits` and corrupt the embed bound.
- * 2. **Storage-buffer binding size.** The carrier and output storage buffers must
- *    each fit `maxStorageBufferBindingSize` (WebGPU's default is 128 MiB, i.e.
- *    below the `u32` ceiling — so with default limits this is what bites first).
+ * 2. **Storage-buffer binding size.** The carrier-sized storage buffers (the embed
+ *    output, the extract carrier) must each fit `maxStorageBufferBindingSize`
+ *    (WebGPU's default is 128 MiB, i.e. below the `u32` ceiling — so with default
+ *    limits this is what bites first).
  */
 export function maxGpuCarrierBytes(device: GPUDevice): number {
   const u32BitBound = Math.floor(0xffffffff / BITS_PER_BYTE);
@@ -136,13 +137,14 @@ export interface BlockSizing {
 }
 
 /**
- * Size the embed block so that words and pixels both divide evenly into it.
+ * Size the embed block: how many pixels one worker handles. A block's first pixel
+ * is a plain multiple of the worker index, so the kernel needs no division to find
+ * it.
  *
- * The two rulers here are measured in **bytes**: a `u32` word is 4 bytes and a
- * pixel is `carrierChannels` (3 or 4), so they coincide every
- * `lcm(carrierChannels, 4)` bytes. Making that the unit of work is what removes
- * integer division from the kernel — a block's first word and first pixel are
- * both plain multiples of the worker index.
+ * Workers must never write the same word, and neighbouring pixels share words: the
+ * two rulers here are measured in **bytes**, a `u32` word is 4 bytes and a pixel is
+ * `carrierChannels` (3 or 4), so they coincide every `lcm(carrierChannels, 4)`
+ * bytes. A block of that many bytes gives each worker whole words of its own:
  *
  * - RGBA (4): lcm(4, 4) = 4 bytes  -> 1 word, 1 pixel.
  * - RGB  (3): lcm(3, 4) = 12 bytes -> 3 words, 4 pixels.
@@ -261,10 +263,7 @@ export function withByte(word: number, subIndex: number, byte: number): number {
 const sharedParams = {
   slotsPerPixel: gpuData.u32,
   carrierChannels: gpuData.u32,
-  wordsPerBlock: gpuData.u32,
   pixelsPerBlock: gpuData.u32,
-  /** Words in the output buffer — the bound each kernel clamps its writes to. */
-  numWords: gpuData.u32,
   /**
    * Total blocks of work in this dispatch. The grid-stride loop in each kernel
    * runs until it passes this, so it is the problem size rather than the worker
@@ -274,15 +273,16 @@ const sharedParams = {
 } as const;
 
 /**
- * Uniforms for the embed kernel. The two extra fields are both end-of-data
- * bounds: one for the payload, one for the carrier.
+ * Uniforms for the embed kernel. The two extra fields are both end-of-stream
+ * bounds: one in pixels, for whole pixels past the stream, and one in bits, for
+ * the slots of the last pixel that the stream doesn't reach.
  */
 const EncodeParams = gpuData.struct({
   ...sharedParams,
-  /** Total bits in the framed stream; bits at or past this keep the carrier's value. */
+  /** Pixels that hold stream bits: the only pixels the kernel visits. */
+  filledPixelCount: gpuData.u32,
+  /** Total bits in the framed stream; slots at or past this keep the carrier's bit. */
   totalBits: gpuData.u32,
-  /** Carrier length in bytes, so the final block skips any past-the-end bytes. */
-  totalBytes: gpuData.u32,
 });
 
 /**
@@ -292,6 +292,10 @@ const EncodeParams = gpuData.struct({
  */
 const DecodeParams = gpuData.struct({
   ...sharedParams,
+  /** Output words per block. */
+  wordsPerBlock: gpuData.u32,
+  /** Words in the output buffer — the bound the kernel clamps its writes to. */
+  numWords: gpuData.u32,
   /** Pixel and slot the first harvested bit lives in, both computed on the host. */
   startPixel: gpuData.u32,
   startSlot: gpuData.u32,
@@ -300,9 +304,10 @@ const DecodeParams = gpuData.struct({
 /**
  * Bindings for the embed kernel. Named entries replace hand-synced `@binding(n)`
  * indices — the layout and the kernel cannot drift apart without a type error.
+ * There's no carrier: the output buffer starts as a copy of it, and the kernel edits
+ * that copy in place.
  */
 const encodeLayout = tgpu.bindGroupLayout({
-  carrier: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   stream: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   plan: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'readonly' },
   output: { storage: (n: number) => gpuData.arrayOf(gpuData.u32, n), access: 'mutable' },
@@ -318,16 +323,17 @@ const decodeLayout = tgpu.bindGroupLayout({
 });
 
 /**
- * Embed kernel — one worker per aligned block (see {@link blockSizing}), striding
+ * Embed kernel — one worker per block of pixels (see {@link blockSizing}), striding
  * across the grid so that the number of workers never depends on the carrier size.
  *
- * For each block it owns, the worker first copies that block's words from the
- * carrier to the output, then read-modify-writes only those words. Because blocks
- * are disjoint and word-aligned, it is the sole writer of every word it touches,
- * so no other worker can interleave — the reason no atomics are needed. Alpha is
- * never visited (the channel loop stops at `EMBEDDABLE_CHANNELS`), so it passes
- * through byte-exact, and bytes whose bit index is past the stream keep their
- * carrier value.
+ * The output buffer starts as an upload of the carrier, so the kernel only edits
+ * the bytes that change. For each pixel in its block, the worker finds the pixel's
+ * first byte by multiplication, `globalPixelIndex * carrierChannels`, and
+ * read-modify-writes its words. No two workers' pixels share a word (see
+ * {@link blockSizing}), so each worker is the sole writer of every word it touches,
+ * and no other worker can interleave — the reason no atomics are needed. Alpha is
+ * never visited (the channel loop stops at `EMBEDDABLE_CHANNELS`), and neither are
+ * the pixels the stream doesn't reach, so both keep their carrier values.
  */
 const encodeKernel = tgpu['~unstable'].computeFn({
   in: {
@@ -338,9 +344,9 @@ const encodeKernel = tgpu['~unstable'].computeFn({
 })((input) => {
   const params = encodeLayout.$.params;
   // Every worker advances by the size of the whole grid, so consecutive workers
-  // stay on consecutive blocks at every step — which keeps their reads adjacent
-  // in memory. Handing each worker a contiguous chunk instead would partition the
-  // work just as correctly but scatter those reads.
+  // stay on consecutive blocks at every step — which keeps their memory accesses
+  // close together. Handing each worker a contiguous chunk instead would partition
+  // the work just as correctly but scatter those accesses.
   const totalWorkerCount = input.numWorkgroups.x * gpuData.u32(WORKGROUP_SIZE);
 
   for (
@@ -348,45 +354,30 @@ const encodeKernel = tgpu['~unstable'].computeFn({
     blockIndex < params.blockCount;
     blockIndex += totalWorkerCount
   ) {
-    const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
     const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
 
-    // Copy this block's words through, so untouched bytes (alpha, and everything
-    // past the payload) keep their original values.
-    for (
-      let localWordIndex = gpuData.u32(0);
-      localWordIndex < params.wordsPerBlock;
-      localWordIndex++
-    ) {
-      const globalWordIndex = blockFirstWordIndex + localWordIndex;
-      if (globalWordIndex < params.numWords) {
-        encodeLayout.$.output[globalWordIndex] = encodeLayout.$.carrier[globalWordIndex]!;
-      }
-    }
-
-    // Walk this block's pixels and their embeddable channels. Both indices are
-    // multiplications off the block origin, so no division is ever needed. The
+    // Walk this block's pixels and their embeddable channels. Every index is a
+    // multiplication off the block origin, so no division is ever needed. The
     // channel loop stops before alpha, which is therefore never written.
     for (
       let localPixelIndex = gpuData.u32(0);
       localPixelIndex < params.pixelsPerBlock;
       localPixelIndex++
     ) {
+      const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
+      // The last block can run past the stream's last pixel.
+      if (globalPixelIndex >= params.filledPixelCount) {
+        continue;
+      }
+      const pixelFirstByteIndex = globalPixelIndex * params.carrierChannels;
+
       for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
-        const localByteIndex = localPixelIndex * params.carrierChannels + channel;
-        const globalByteIndex = blockFirstWordIndex * gpuData.u32(BYTES_PER_WORD) + localByteIndex;
-        if (globalByteIndex >= params.totalBytes) {
-          continue;
-        }
-        const globalWordIndex = blockFirstWordIndex + (localByteIndex >> gpuData.u32(2));
-        if (globalWordIndex >= params.numWords) {
-          continue;
-        }
-        const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
+        const globalByteIndex = pixelFirstByteIndex + channel;
+        const globalWordIndex = globalByteIndex >> gpuData.u32(2);
 
         let byte = byteOfWord(
           encodeLayout.$.output[globalWordIndex]!,
-          localByteIndex & gpuData.u32(3),
+          globalByteIndex & gpuData.u32(3),
         );
         // Every slot targeting this channel contributes one payload bit.
         for (let slot = gpuData.u32(0); slot < params.slotsPerPixel; slot++) {
@@ -408,7 +399,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
         }
         encodeLayout.$.output[globalWordIndex] = withByte(
           encodeLayout.$.output[globalWordIndex]!,
-          localByteIndex & gpuData.u32(3),
+          globalByteIndex & gpuData.u32(3),
           byte,
         );
       }
@@ -518,8 +509,10 @@ function buildLsbPipelines(device: GPUDevice): LsbPipelines {
 }
 
 /**
- * Embed `stream` into `carrierImage` on the GPU. Every buffer the call creates is
- * destroyed when it ends, whether it succeeds or throws.
+ * Embed `stream` into `carrierImage` on the GPU. The output buffer starts as an upload
+ * of the carrier, and the kernel edits it in place, visiting only the pixels the
+ * stream reaches. Every buffer the call creates is destroyed when it ends, whether it
+ * succeeds or throws.
  */
 async function encodeOnGpu(
   pipelines: LsbPipelines,
@@ -532,16 +525,23 @@ async function encodeOnGpu(
   const carrierWords = packBytesToWords(carrierImage.data);
   const streamWords = packBytesToWords(stream);
   const planWords = flattenPlan(plan);
-  const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierImage.channels);
-  const numWords = carrierWords.length;
-  const blockCount = Math.ceil(numWords / wordsPerBlock);
+  const slotsPerPixel = plan.slotChannel.length;
+  const totalBits = stream.length * BITS_PER_BYTE;
+  // The pixels that hold stream bits. The capacity check has already made sure
+  // they're all inside the image.
+  const filledPixelCount = Math.ceil(totalBits / slotsPerPixel);
+  const { pixelsPerBlock } = blockSizing(carrierImage.channels);
+  const blockCount = Math.ceil(filledPixelCount / pixelsPerBlock);
 
   return withCallBuffers(async (track) => {
-    // Typed arrays go straight in: TypeGPU copies them into the buffer in one go,
-    // while a plain array of numbers is written one element at a time. Converting
-    // the carrier to a plain array first was most of the cost of a GPU encode.
-    const carrierBuffer = track(
-      root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords), carrierWords).$usage('storage'),
+    // The output starts as the carrier. Typed arrays go straight in: TypeGPU copies
+    // them into the buffer in one go, while a plain array of numbers is written one
+    // element at a time. Converting the carrier to a plain array first was most of
+    // the cost of a GPU encode.
+    const outputBuffer = track(
+      root
+        .createBuffer(gpuData.arrayOf(gpuData.u32, carrierWords.length), carrierWords)
+        .$usage('storage'),
     );
     // A zero-length storage buffer is invalid, so keep at least one word.
     const streamBuffer = track(
@@ -557,26 +557,20 @@ async function encodeOnGpu(
         .createBuffer(gpuData.arrayOf(gpuData.u32, planWords.length), planWords)
         .$usage('storage'),
     );
-    const outputBuffer = track(
-      root.createBuffer(gpuData.arrayOf(gpuData.u32, numWords)).$usage('storage'),
-    );
     const paramsBuffer = track(
       root
         .createBuffer(EncodeParams, {
-          slotsPerPixel: plan.slotChannel.length,
+          slotsPerPixel,
           carrierChannels: carrierImage.channels,
-          wordsPerBlock,
           pixelsPerBlock,
-          numWords,
           blockCount,
-          totalBits: stream.length * BITS_PER_BYTE,
-          totalBytes: carrierImage.data.length,
+          filledPixelCount,
+          totalBits,
         })
         .$usage('uniform'),
     );
 
     const bindGroup = root.createBindGroup(encodeLayout, {
-      carrier: carrierBuffer,
       stream: streamBuffer,
       plan: planBuffer,
       output: outputBuffer,

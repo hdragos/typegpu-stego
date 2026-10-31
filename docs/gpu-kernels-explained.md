@@ -12,13 +12,13 @@
 
 Both kernels use these buffers directly; nothing is passed as an argument.
 
-| buffer    | access     | contents                                                      |
-| --------- | ---------- | ------------------------------------------------------------- |
-| `carrier` | read-only  | the image, packed into 32-bit words                           |
-| `stream`  | read-only  | the framed payload (embed only)                               |
-| `plan`    | read-only  | the slots, flattened: `[channel, plane, channel, plane, ...]` |
-| `output`  | read-write | a copy of the image (embed) or the payload (extract)          |
-| `params`  | uniform    | sizes and offsets computed on the host                        |
+| buffer    | access     | contents                                                              |
+| --------- | ---------- | --------------------------------------------------------------------- |
+| `carrier` | read-only  | the image, packed into 32-bit words (extract only)                    |
+| `stream`  | read-only  | the framed payload (embed only)                                       |
+| `plan`    | read-only  | the slots, flattened: `[channel, plane, channel, plane, ...]`         |
+| `output`  | read-write | the image, uploaded and then edited (embed), or the payload (extract) |
+| `params`  | uniform    | sizes and offsets computed on the host                                |
 
 Both kernels run inside the
 [grid-stride loop](gpu-parallelization.md#the-grid-stride-loop): each worker handles a
@@ -27,23 +27,18 @@ that loop, which is one block.
 
 ## The embed kernel
 
-For each byte of its block, the worker works out which payload bits belong there, sets
-them, and writes the byte back.
+For each pixel of its block, the worker finds the pixel's bytes, works out which
+payload bits belong in each, sets them, and writes the byte back.
 
-### Copy the block
+### Start from the image
 
-```ts
-for (localWordIndex = 0 .. wordsPerBlock) {
-  const globalWordIndex = blockFirstWordIndex + localWordIndex;
-  if (globalWordIndex < params.numWords) {
-    output[globalWordIndex] = carrier[globalWordIndex];
-  }
-}
-```
+The embed kernel has no `carrier` buffer. The host uploads the image straight into
+the output buffer, so before the kernel runs, the output already is the image.
+Anything the kernel doesn't change keeps its value: alpha, and everything past the
+stream. The kernel only edits the pixels the stream reaches.
 
-The worker first copies its words into the output, so anything the kernel doesn't
-change, alpha and everything past the payload, keeps its value. The rest of the kernel
-edits this copy, which no other worker touches.
+A separate carrier buffer would cost a second image-sized buffer, and a copy of every
+word, only for the kernel to leave most of them alone.
 
 ### The loops
 
@@ -56,22 +51,32 @@ for (localPixelIndex = 0 .. pixelsPerBlock)    // each pixel in the block
 The channel loop stops after blue, so the code never reaches alpha; there is no alpha
 check.
 
+### Find the pixel
+
+```ts
+const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
+...
+const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
+if (globalPixelIndex >= params.filledPixelCount) continue;
+const pixelFirstByteIndex = globalPixelIndex * params.carrierChannels;
+```
+
+A block is `pixelsPerBlock` pixels, so each pixel's index is a multiplication and an
+addition away from the block index, and its first byte is one more multiplication.
+The guard skips pixels past the end of the stream, which the last block can reach,
+because the block count is rounded up.
+
 ### Find the byte
 
 ```ts
-const localByteIndex = localPixelIndex * params.carrierChannels + channel;
-const globalByteIndex = blockFirstWordIndex * BYTES_PER_WORD + localByteIndex;
-if (globalByteIndex >= params.totalBytes) continue;
-
-const globalWordIndex = blockFirstWordIndex + (localByteIndex >> 2);
-if (globalWordIndex >= params.numWords) continue;
-let byte = byteOfWord(output[globalWordIndex], localByteIndex & 3);
+const globalByteIndex = pixelFirstByteIndex + channel;
+const globalWordIndex = globalByteIndex >> 2;
+let byte = byteOfWord(output[globalWordIndex], globalByteIndex & 3);
 ```
 
 The byte offset multiplies by `carrierChannels`, 3 or 4, not by
 `EMBEDDABLE_CHANNELS`, so the same code handles RGB and RGBA. `>> 2` and `& 3` split
-the offset into a word and a byte within it. The guards skip bytes past the end of the
-image, which the last block can reach because the block count is rounded up.
+the offset into a word and a byte within it.
 
 ### Set the payload bits
 
@@ -88,13 +93,13 @@ for (slot = 0 .. slotsPerPixel) {
   byte = setBitPlane(byte, plane, streamBit);
 }
 
-output[globalWordIndex] = withByte(output[globalWordIndex], localByteIndex & 3, byte);
+output[globalWordIndex] = withByte(output[globalWordIndex], globalByteIndex & 3, byte);
 ```
 
 `streamBitIndex` is the formula from [gpu-bit-mapping.md](gpu-bit-mapping.md). The
 payload is packed into words too, so fetching a bit takes two steps: the word, then the
-byte within it. Past the end of the payload the guard skips the slot, so the carrier
-keeps its original bit.
+byte within it. The stream's last pixel can have slots left over; the guard skips
+them, so they keep the image's bit.
 
 All the bits for one byte are set in a local variable, then the byte is written once.
 Two separate read-modify-write cycles could let the second erase the first. With masks
@@ -183,14 +188,14 @@ if (globalWordIndex < params.numWords) {
 
 ## The two kernels side by side
 
-|                        | embed                                        | extract                                      |
-| ---------------------- | -------------------------------------------- | -------------------------------------------- |
-| question               | which payload bits go into my carrier bytes? | which carrier bits make up my payload bytes? |
-| a worker owns          | a block of image words                       | a block of payload words                     |
-| positions come from    | a formula, per byte                          | a cursor, one slot at a time                 |
-| block size             | `lcm(carrierChannels, 4)` bytes              | `lcm(slotsPerPixel, 32)` bits                |
-| starts at              | the image's first byte                       | after the header (`startPixel`, `startSlot`) |
-| end bound              | `totalBits` and `totalBytes`                 | none; the readback is sized to the payload   |
-| copies the input first | yes, so alpha and the tail survive           | no; every output bit is written              |
-| alpha                  | never visited                                | never read                                   |
-| header                 | added on the host before the dispatch        | read and checked on the CPU first            |
+|                      | embed                                        | extract                                      |
+| -------------------- | -------------------------------------------- | -------------------------------------------- |
+| question             | which payload bits go into my carrier bytes? | which carrier bits make up my payload bytes? |
+| a worker owns        | a block of pixels                            | a block of payload words                     |
+| positions come from  | a formula, per pixel                         | a cursor, one slot at a time                 |
+| block size           | `lcm(carrierChannels, 4)` bytes of pixels    | `lcm(slotsPerPixel, 32)` bits                |
+| starts at            | the image's first pixel                      | after the header (`startPixel`, `startSlot`) |
+| end bound            | `filledPixelCount` and `totalBits`           | none; the readback is sized to the payload   |
+| the output starts as | the image, so alpha and the tail survive     | nothing; every output bit is written         |
+| alpha                | never visited                                | never read                                   |
+| header               | added on the host before the dispatch        | read and checked on the CPU first            |

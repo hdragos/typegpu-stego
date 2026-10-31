@@ -17,20 +17,21 @@ name ending in `Index` is a position, and the same name without it is the value 
 `local` positions count from the start of a block, `global` ones from the start of the
 image or buffer.
 
-| name                                            | meaning                                                                                        |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `carrier`                                       | the image's bytes, read but never changed                                                      |
-| `output`                                        | the bytes being written: a copy of the carrier when encoding, the payload when decoding        |
-| `stream`                                        | the bytes being embedded: the framing header, then the payload                                 |
-| `streamByteIndex`, `streamByte`                 | a byte of the stream: where it is, and its value                                               |
-| `streamBitIndex`, `streamBit`                   | a bit of the stream, counted from the start of the stream                                      |
-| `bitFromMsb`                                    | a bit's position within its byte, counted from the most significant bit                        |
-| `globalPixelIndex`                              | a pixel's position in the image                                                                |
-| `pixelFirstByteIndex`                           | where the current pixel starts: the CPU's running form of `globalPixelIndex * carrierChannels` |
-| `slot`, `channel`, `plane`                      | a slot of the pixel, and the channel and bit-plane it points to                                |
-| `globalByteIndex`                               | when encoding: a byte's position in the image, which the output shares                         |
-| `carrierByteIndex`, `carrierByte`, `carrierBit` | when decoding: a carrier byte's position, its value, and the bit read from it                  |
-| `byte`, `word`                                  | the byte or 32-bit word being changed or built                                                 |
+| name                                            | meaning                                                                                                        |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `carrier`                                       | the image's bytes, read but never changed                                                                      |
+| `output`                                        | the bytes being written: when encoding, a copy of the carrier that the codec edits; when decoding, the payload |
+| `stream`                                        | the bytes being embedded: the framing header, then the payload                                                 |
+| `streamByteIndex`, `streamByte`                 | a byte of the stream: where it is, and its value                                                               |
+| `streamBitIndex`, `streamBit`                   | a bit of the stream, counted from the start of the stream                                                      |
+| `bitFromMsb`                                    | a bit's position within its byte, counted from the most significant bit                                        |
+| `globalPixelIndex`                              | a pixel's position in the image                                                                                |
+| `pixelFirstByteIndex`                           | where the current pixel starts: `globalPixelIndex * carrierChannels`, which the CPU keeps as a running total   |
+| `filledPixelCount`                              | when encoding: how many pixels the stream reaches                                                              |
+| `slot`, `channel`, `plane`                      | a slot of the pixel, and the channel and bit-plane it points to                                                |
+| `globalByteIndex`                               | when encoding: a byte's position in the image, which the output shares                                         |
+| `carrierByteIndex`, `carrierByte`, `carrierBit` | when decoding: a carrier byte's position, its value, and the bit read from it                                  |
+| `byte`, `word`                                  | the byte or 32-bit word being changed or built                                                                 |
 
 ## The rule
 
@@ -122,30 +123,40 @@ time, which makes it the harder one to catch.
 
 ## The embed arithmetic
 
-Everything here is multiplication, addition, and shifts or masks by powers of two,
-all exact on `u32`:
+The output buffer starts as an upload of the image, so the kernel only has to visit
+the pixels the stream reaches: the first `filledPixelCount`. The host works out the
+counts, the only divisions involved:
 
 ```
-blockFirstWordIndex  = blockIndex * wordsPerBlock
+filledPixelCount = ceil(totalBits / slotsPerPixel)
+blockCount       = ceil(filledPixelCount / pixelsPerBlock)
+```
+
+Everything in the kernel is multiplication, addition, and shifts or masks by powers
+of two, all exact on `u32`:
+
+```
 blockFirstPixelIndex = blockIndex * pixelsPerBlock
 
-for each localPixelIndex in the block, and each channel R, G, B:
-  localByteIndex   = localPixelIndex * carrierChannels + channel
-  globalByteIndex  = blockFirstWordIndex * BYTES_PER_WORD + localByteIndex
-  skip if globalByteIndex >= totalBytes                 (past the end of the image)
-  globalWordIndex  = blockFirstWordIndex + (localByteIndex >> 2)
+for each localPixelIndex in the block:
   globalPixelIndex = blockFirstPixelIndex + localPixelIndex
-  byte = byteOfWord(output[globalWordIndex], localByteIndex & 3)
+  skip if globalPixelIndex >= filledPixelCount        (past the end of the stream)
+  pixelFirstByteIndex = globalPixelIndex * carrierChannels
 
-  for each slot on this channel:
-    streamBitIndex  = globalPixelIndex * slotsPerPixel + slot
-    skip if streamBitIndex >= totalBits                 (past the end of the payload)
-    streamByteIndex = streamBitIndex >> 3
-    streamByte      = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3)
-    streamBit       = bitOfByte(streamByte, streamBitIndex & 7)
-    byte            = setBitPlane(byte, plane, streamBit)
+  for each channel R, G, B:
+    globalByteIndex = pixelFirstByteIndex + channel
+    globalWordIndex = globalByteIndex >> 2
+    byte = byteOfWord(output[globalWordIndex], globalByteIndex & 3)
 
-  output[globalWordIndex] = withByte(output[globalWordIndex], localByteIndex & 3, byte)
+    for each slot on this channel:
+      streamBitIndex  = globalPixelIndex * slotsPerPixel + slot
+      skip if streamBitIndex >= totalBits             (the last pixel's unused slots)
+      streamByteIndex = streamBitIndex >> 3
+      streamByte      = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3)
+      streamBit       = bitOfByte(streamByte, streamBitIndex & 7)
+      byte            = setBitPlane(byte, plane, streamBit)
+
+    output[globalWordIndex] = withByte(output[globalWordIndex], globalByteIndex & 3, byte)
 ```
 
 `byteOfWord` picks a byte out of a word, and `bitOfByte` picks one bit out of a byte,
@@ -163,14 +174,14 @@ written back. Alpha gets none.
 
 ## RGB and RGBA compared
 
-|                        | RGB                        | RGBA                     |
-| ---------------------- | -------------------------- | ------------------------ |
-| bytes                  | `width * height * 3`       | `width * height * 4`     |
-| block                  | 3 words, 4 pixels          | 1 word, 1 pixel          |
-| blocks                 | about `width * height / 4` | `width * height`         |
-| alpha                  | none                       | copied through unchanged |
-| padding to whole words | up to 3 bytes              | none                     |
-| capacity               | same                       | same                     |
+|                        | RGB                          | RGBA                        |
+| ---------------------- | ---------------------------- | --------------------------- |
+| bytes                  | `width * height * 3`         | `width * height * 4`        |
+| block                  | 3 words, 4 pixels            | 1 word, 1 pixel             |
+| blocks                 | about `filledPixelCount / 4` | `filledPixelCount`          |
+| alpha                  | none                         | left as uploaded, unchanged |
+| padding to whole words | up to 3 bytes                | none                        |
+| capacity               | same                         | same                        |
 
 Capacity is `floor(width * height * slotsPerPixel / 8)` bytes, minus the header. Only
 R, G and B carry data, so an RGBA image holds no more than an RGB image of the same
