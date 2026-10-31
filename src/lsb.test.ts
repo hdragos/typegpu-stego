@@ -7,7 +7,15 @@ import {
 } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
 import { Framing, HEADER_SIZES } from './framing';
-import { LsbCodec, buildPlan, readPayloadExtent, storableBytes } from './lsb';
+import {
+  DEFAULT_PIXEL_STRIDE,
+  LsbCodec,
+  buildPlan,
+  pixelStrideToFill,
+  readPayloadExtent,
+  storableBytes,
+  type LsbOptions,
+} from './lsb';
 
 function toBytes(text: string): Uint8Array {
   return Uint8Array.from(text, (ch) => ch.charCodeAt(0));
@@ -43,6 +51,32 @@ function blank(width: number, height: number, channels: ChannelCount = 4): Pixel
  */
 async function embedRawStream(carrierImage: PixelBuffer, stream: Uint8Array): Promise<PixelBuffer> {
   return new LsbCodec({ framing: Framing.RAW }).encode(carrierImage, stream);
+}
+
+/** The image made of every `pixelStride`-th pixel of `image`, from pixel 0, as one row. */
+function imageOfPixelsInOrder(image: PixelBuffer, pixelStride: number): PixelBuffer {
+  const keptPixelCount = Math.ceil((image.width * image.height) / pixelStride);
+  const data = new Uint8ClampedArray(keptPixelCount * image.channels);
+  for (let keptIndex = 0; keptIndex < keptPixelCount; keptIndex++) {
+    const sourceStart = keptIndex * pixelStride * image.channels;
+    data.set(
+      image.data.subarray(sourceStart, sourceStart + image.channels),
+      keptIndex * image.channels,
+    );
+  }
+  return createPixelBuffer(data, keptPixelCount, 1, image.channels);
+}
+
+/** The bytes of every pixel of `image` that isn't in the order at `pixelStride`. */
+function bytesOutsideOrder(image: PixelBuffer, pixelStride: number): number[] {
+  const bytes: number[] = [];
+  for (let pixelIndex = 0; pixelIndex < image.width * image.height; pixelIndex++) {
+    if (pixelIndex % pixelStride !== 0) {
+      const start = pixelIndex * image.channels;
+      bytes.push(...image.data.subarray(start, start + image.channels));
+    }
+  }
+  return bytes;
 }
 
 /** Hand-build a FULL-framed byte stream (independently of addFraming) with a chosen length. */
@@ -339,6 +373,211 @@ describe('LsbCodec', () => {
     });
   });
 
+  describe('pixel stride', () => {
+    it('defaults to 1, the layout images had before strides existed', async () => {
+      expect(DEFAULT_PIXEL_STRIDE).toBe(1);
+      const carrierImage = carrier(16, 16);
+      const message = toBytes('default stride');
+      const byDefault = await new LsbCodec().encode(carrierImage, message);
+      const explicit = await new LsbCodec({ pixelStride: 1 }).encode(carrierImage, message);
+      expect(explicit.data).toEqual(byDefault.data);
+    });
+
+    it('pins the layout: the stream goes into pixels 0, k, 2k and so on', async () => {
+      // One stream byte, MSB first, into R, G and B bit 0 of each pixel. RAW framing,
+      // so nothing else is embedded, and a blank 6x1 RGBA carrier.
+      const stream = new Uint8Array([0b1010_0110]);
+      const encodeAt = async (pixelStride: number) =>
+        (await new LsbCodec({ framing: Framing.RAW, pixelStride }).encode(blank(6, 1), stream))
+          .data;
+      // Bits 1,0,1 | 0,0,1 | 1,0 go into pixels 0, 1 and 2.
+      expect(await encodeAt(1)).toEqual(
+        Uint8ClampedArray.from(
+          [
+            [1, 0, 1, 0],
+            [0, 0, 1, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+          ].flat(),
+        ),
+      );
+      // At stride 2, the same bits go into pixels 0, 2 and 4.
+      expect(await encodeAt(2)).toEqual(
+        Uint8ClampedArray.from(
+          [
+            [1, 0, 1, 0],
+            [0, 0, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 0],
+          ].flat(),
+        ),
+      );
+    });
+
+    const strideCases = [2, 3, 7].flatMap((pixelStride) =>
+      ([3, 4] as const).map((channels) => ({ pixelStride, channels })),
+    );
+
+    it.each(strideCases)(
+      'round-trips at stride $pixelStride on $channels channels',
+      async ({ pixelStride, channels }) => {
+        for (const channelMasks of [
+          [1, 1, 1],
+          [1, 2, 3],
+        ]) {
+          const codec = new LsbCodec({ channelMasks, pixelStride });
+          const message = toBytes(`stride ${pixelStride}, masks ${channelMasks.join(' ')}`);
+          const stego = await codec.encode(carrier(32, 32, channels), message);
+          expect(await codec.decode(stego)).toEqual(message);
+        }
+      },
+    );
+
+    it.each(strideCases)(
+      'at stride $pixelStride on $channels channels, changes only the pixels in the order',
+      async ({ pixelStride, channels }) => {
+        const carrierImage = carrier(32, 32, channels);
+        const message = toBytes('only every k-th pixel');
+        const stego = await new LsbCodec({ pixelStride }).encode(carrierImage, message);
+        // Every pixel in between keeps every byte.
+        expect(bytesOutsideOrder(stego, pixelStride)).toEqual(
+          bytesOutsideOrder(carrierImage, pixelStride),
+        );
+        // The pixels in the order hold what stride 1 writes into them on their own,
+        // which also leaves their alpha alone.
+        const expected = await new LsbCodec().encode(
+          imageOfPixelsInOrder(carrierImage, pixelStride),
+          message,
+        );
+        expect(imageOfPixelsInOrder(stego, pixelStride).data).toEqual(expected.data);
+      },
+    );
+
+    it('counts only the pixels in the order toward capacity', () => {
+      // 8x8 = 64 pixels, 3 slots per pixel, FULL framing.
+      const carrierImage = carrier(8, 8);
+      const capacityAt = (pixelStride: number) =>
+        new LsbCodec({ pixelStride }).capacity(carrierImage);
+      const header = HEADER_SIZES[Framing.FULL];
+      expect(capacityAt(1)).toBe(24 - header); // 64 pixels -> 24 bytes
+      expect(capacityAt(2)).toBe(12 - header); // 32 pixels -> 12 bytes
+      expect(capacityAt(3)).toBe(8 - header); // ceil(64 / 3) = 22 pixels -> 66 bits -> 8 bytes
+      expect(capacityAt(4)).toBe(0); // 16 pixels -> 6 bytes, less than the header
+    });
+
+    it('reaches pixel 0 alone once the stride is the pixel count or more', () => {
+      // RAW framing and every plane of R, G and B, so one pixel holds 3 bytes.
+      const carrierImage = carrier(8, 8);
+      const capacityAt = (pixelStride: number) =>
+        new LsbCodec({
+          framing: Framing.RAW,
+          channelMasks: [255, 255, 255],
+          pixelStride,
+        }).capacity(carrierImage);
+      expect(capacityAt(63)).toBe(6); // pixels 0 and 63
+      expect(capacityAt(64)).toBe(3);
+      expect(capacityAt(65)).toBe(3);
+      expect(capacityAt(Number.MAX_SAFE_INTEGER)).toBe(3);
+    });
+
+    it('round-trips at the largest stride, changing pixel 0 only', async () => {
+      const codec = new LsbCodec({
+        framing: Framing.RAW,
+        channelMasks: [255, 255, 255],
+        pixelStride: Number.MAX_SAFE_INTEGER,
+      });
+      const carrierImage = carrier(8, 8);
+      const message = toBytes('abc');
+      const stego = await codec.encode(carrierImage, message);
+      expect(await codec.decode(stego)).toEqual(message);
+      expect(stego.data.subarray(4)).toEqual(carrierImage.data.subarray(4));
+    });
+
+    describe('capacity guard at stride 3', () => {
+      // 16x16 = 256 pixels -> 86 in the order -> 32 storable bytes -> capacity 25.
+      const codec = new LsbCodec({ pixelStride: 3 });
+      const carrierImage = carrier(16, 16);
+
+      it('has the capacity of the pixels in the order', () => {
+        expect(codec.capacity(carrierImage)).toBe(32 - HEADER_SIZES[Framing.FULL]);
+      });
+
+      it('accepts a payload below capacity', async () => {
+        const under = new Uint8Array(codec.capacity(carrierImage) - 1).fill(0x5a);
+        expect(await codec.decode(await codec.encode(carrierImage, under))).toEqual(under);
+      });
+
+      it('accepts a payload exactly at capacity', async () => {
+        const exact = new Uint8Array(codec.capacity(carrierImage)).fill(0x5a);
+        expect(await codec.decode(await codec.encode(carrierImage, exact))).toEqual(exact);
+      });
+
+      it('rejects a payload one byte over capacity', async () => {
+        const capacity = codec.capacity(carrierImage);
+        const rejection = codec.encode(carrierImage, new Uint8Array(capacity + 1));
+        await expect(rejection).rejects.toBeInstanceOf(CapacityExceededError);
+        await expect(rejection).rejects.toMatchObject({
+          requiredBytes: capacity + 1,
+          availableBytes: capacity,
+        });
+      });
+    });
+
+    it.each([
+      [2, 3],
+      [2, 1],
+      [1, 2],
+    ])(
+      'does not find a payload encoded at stride %i when decoding at stride %i',
+      async (encodeStride, decodeStride) => {
+        const stego = await new LsbCodec({ pixelStride: encodeStride }).encode(
+          blank(16, 16),
+          toBytes('secret'),
+        );
+        await expect(
+          new LsbCodec({ pixelStride: decodeStride }).decode(stego),
+        ).rejects.toBeInstanceOf(MalformedStegoError);
+      },
+    );
+
+    it.each([0, -1, 1.5, NaN, Infinity, -Infinity, 2 ** 53])(
+      'rejects the stride %s at construction',
+      (pixelStride) => {
+        expect(() => new LsbCodec({ pixelStride })).toThrow(RangeError);
+      },
+    );
+
+    it('rejects a stride that is not a number, even a numeric string', () => {
+      const numericString = '2' as unknown as number;
+      expect(() => new LsbCodec({ pixelStride: numericString })).toThrow(RangeError);
+    });
+
+    it('accepts any whole number of at least 1', () => {
+      for (const pixelStride of [1, 2, 1000, Number.MAX_SAFE_INTEGER]) {
+        expect(() => new LsbCodec({ pixelStride })).not.toThrow();
+      }
+    });
+
+    it('works with LENGTH framing', async () => {
+      const codec = new LsbCodec({ framing: Framing.LENGTH, pixelStride: 5 });
+      const message = toBytes('length mode, stride 5');
+      expect(await codec.decode(await codec.encode(carrier(32, 32), message))).toEqual(message);
+    });
+
+    it('works with RAW framing: decode returns every storable byte, payload first', async () => {
+      const codec = new LsbCodec({ framing: Framing.RAW, pixelStride: 5 });
+      const carrierImage = carrier(32, 32);
+      const message = toBytes('raw, stride 5');
+      const out = await codec.decode(await codec.encode(carrierImage, message));
+      expect(out.length).toBe(codec.capacity(carrierImage));
+      expect(out.slice(0, message.length)).toEqual(message);
+    });
+  });
+
   it('is stateless across instances with matching config', async () => {
     const message = toBytes('stateless');
     const stego = await new LsbCodec().encode(carrier(16, 16), message);
@@ -350,7 +589,7 @@ describe('readPayloadExtent', () => {
   // The single source of truth for decode's header handling: both the CPU codec
   // and the GPU backend call this, so MalformedStegoError behaviour cannot drift
   // between them. Previously each backend carried its own copy of these guards.
-  const plan = buildPlan([1, 1, 1]);
+  const plan = buildPlan([1, 1, 1], DEFAULT_PIXEL_STRIDE);
   const image = (width: number, height: number, channels: ChannelCount = 4) =>
     createPixelBuffer(new Uint8ClampedArray(width * height * channels), width, height, channels);
 
@@ -358,7 +597,23 @@ describe('readPayloadExtent', () => {
     const carrierImage = image(16, 16);
     expect(readPayloadExtent(carrierImage, plan, Framing.RAW)).toEqual({
       startByte: 0,
-      count: storableBytes(carrierImage, plan.slotChannel.length),
+      count: storableBytes(carrierImage, plan),
+    });
+  });
+
+  it('reads the header and the planes through the pixel stride', async () => {
+    const stridedPlan = buildPlan([1, 1, 1], 3);
+    const carrierImage = image(16, 16); // ceil(256 / 3) = 86 pixels -> 258 bits -> 32 bytes
+    expect(storableBytes(carrierImage, stridedPlan)).toBe(32);
+    expect(readPayloadExtent(carrierImage, stridedPlan, Framing.RAW)).toEqual({
+      startByte: 0,
+      count: 32,
+    });
+    const payload = new Uint8Array([1, 2, 3]);
+    const encoded = await new LsbCodec({ pixelStride: 3 }).encode(carrierImage, payload);
+    expect(readPayloadExtent(encoded, stridedPlan, Framing.FULL)).toEqual({
+      startByte: HEADER_SIZES[Framing.FULL],
+      count: payload.length,
     });
   });
 
@@ -400,5 +655,139 @@ describe('readPayloadExtent', () => {
     const capacity = codec.capacity(carrierImage);
     const encoded = await codec.encode(carrierImage, new Uint8Array(capacity));
     expect(readPayloadExtent(encoded, plan, Framing.FULL).count).toBe(capacity);
+  });
+});
+
+describe('pixelStrideToFill', () => {
+  it('gives the worked example: 1,000 bytes in a 100x100 image take stride 3', () => {
+    // 1,007 framed bytes = 8,056 bits -> 2,686 pixels; floor(9,999 / 2,685) = 3.
+    expect(pixelStrideToFill(blank(100, 100, 3), 1000)).toBe(3);
+  });
+
+  interface FillCase {
+    readonly name: string;
+    readonly width: number;
+    readonly height: number;
+    readonly channels: ChannelCount;
+    readonly payloadLength: number;
+    readonly options: Pick<LsbOptions, 'channelMasks' | 'framing'>;
+  }
+  const fillCases: readonly FillCase[] = [
+    {
+      name: 'RGB, empty payload',
+      width: 37,
+      height: 23,
+      channels: 3,
+      payloadLength: 0,
+      options: {},
+    },
+    { name: 'RGB, 50 bytes', width: 37, height: 23, channels: 3, payloadLength: 50, options: {} },
+    { name: 'RGBA, 1 byte', width: 64, height: 64, channels: 4, payloadLength: 1, options: {} },
+    {
+      name: 'RGBA, 300 bytes, masks [1, 2, 3]',
+      width: 64,
+      height: 64,
+      channels: 4,
+      payloadLength: 300,
+      options: { channelMasks: [1, 2, 3] },
+    },
+    {
+      name: 'RGBA, 99 bytes, LENGTH framing',
+      width: 50,
+      height: 40,
+      channels: 4,
+      payloadLength: 99,
+      options: { framing: Framing.LENGTH },
+    },
+    {
+      name: 'RGB, 10 bytes, RAW framing',
+      width: 50,
+      height: 40,
+      channels: 3,
+      payloadLength: 10,
+      options: { framing: Framing.RAW },
+    },
+  ];
+
+  it.each(fillCases)(
+    'returns the largest stride the payload fits at: $name',
+    async ({ width, height, channels, payloadLength, options }) => {
+      const carrierImage = carrier(width, height, channels);
+      const payload = new Uint8Array(payloadLength).fill(0xa5);
+      const pixelStride = pixelStrideToFill(carrierImage, payloadLength, options);
+      const codec = new LsbCodec({ ...options, pixelStride });
+      // RAW framing decodes every storable byte, so compare the front.
+      const decoded = await codec.decode(await codec.encode(carrierImage, payload));
+      expect(decoded.subarray(0, payloadLength)).toEqual(payload);
+      await expect(
+        new LsbCodec({ ...options, pixelStride: pixelStride + 1 }).encode(carrierImage, payload),
+      ).rejects.toBeInstanceOf(CapacityExceededError);
+    },
+  );
+
+  it('spreads the payload down to the last rows of the image', async () => {
+    // A blank carrier and an all-ones payload, so every slot the payload reaches flips.
+    const carrierImage = blank(64, 64, 3);
+    const payload = new Uint8Array(100).fill(0xff);
+    const lastChangedRow = async (pixelStride: number) => {
+      const stego = await new LsbCodec({ pixelStride }).encode(carrierImage, payload);
+      let lastChangedByte = stego.data.length - 1;
+      while (stego.data[lastChangedByte] === carrierImage.data[lastChangedByte]) {
+        lastChangedByte--;
+      }
+      return Math.floor(lastChangedByte / carrierImage.channels / carrierImage.width);
+    };
+    // 107 framed bytes = 856 bits -> 286 pixels.
+    expect(await lastChangedRow(1)).toBe(4); // pixel 285
+    const pixelStride = pixelStrideToFill(carrierImage, payload.length);
+    expect(pixelStride).toBe(14); // floor(4,095 / 285)
+    expect(await lastChangedRow(pixelStride)).toBe(62); // pixel 285 * 14 = 3,990, of 64 rows
+  });
+
+  it('returns 1 when the payload needs every pixel, or nearly', () => {
+    const carrierImage = carrier(8, 8); // capacity 17 at stride 1
+    expect(pixelStrideToFill(carrierImage, 17)).toBe(1); // 24 bytes -> 64 pixels, all of them
+    expect(pixelStrideToFill(carrierImage, 16)).toBe(1); // 23 bytes -> 62 pixels
+  });
+
+  it('throws CapacityExceededError when the payload does not fit even at stride 1', () => {
+    const oneOverCapacity = () => pixelStrideToFill(carrier(8, 8), 18);
+    expect(oneOverCapacity).toThrow(CapacityExceededError);
+    expect(oneOverCapacity).toThrow(
+      expect.objectContaining({ requiredBytes: 18, availableBytes: 17 }),
+    );
+  });
+
+  it('returns 1 when the whole stream fits in pixel 0', () => {
+    const raw = { framing: Framing.RAW };
+    expect(pixelStrideToFill(carrier(8, 8), 0, raw)).toBe(1); // an empty stream
+    const allPlanes = { ...raw, channelMasks: [255, 255, 255] };
+    expect(pixelStrideToFill(carrier(8, 8), 3, allPlanes)).toBe(1); // 24 bits, one pixel
+    expect(pixelStrideToFill(carrier(8, 8), 4, allPlanes)).toBe(63); // two pixels: 0 and 63
+  });
+
+  it('depends on the masks and the framing', () => {
+    const carrierImage = carrier(100, 100, 3);
+    expect(pixelStrideToFill(carrierImage, 10)).toBe(222); // 17 bytes -> 46 pixels
+    expect(pixelStrideToFill(carrierImage, 10, { framing: Framing.LENGTH })).toBe(270);
+    expect(pixelStrideToFill(carrierImage, 10, { framing: Framing.RAW })).toBe(384);
+    expect(pixelStrideToFill(carrierImage, 10, { channelMasks: [255, 255, 255] })).toBe(1999);
+  });
+
+  it('rejects a payload length that is not a whole number of bytes', () => {
+    for (const payloadLength of [-1, 1.5, NaN, Infinity, 2 ** 53]) {
+      expect(() => pixelStrideToFill(carrier(8, 8), payloadLength)).toThrow(RangeError);
+    }
+  });
+
+  it('rejects invalid masks, framing and pixel buffers', () => {
+    expect(() => pixelStrideToFill(carrier(8, 8), 1, { channelMasks: [0, 0, 0] })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      pixelStrideToFill(carrier(8, 8), 1, { framing: 'nope' as unknown as Framing }),
+    ).toThrow(RangeError);
+    const bad: PixelBuffer = { data: new Uint8ClampedArray(0), width: 0, height: 1, channels: 4 };
+    expect(() => pixelStrideToFill(bad, 1)).toThrow(PixelBufferError);
   });
 });

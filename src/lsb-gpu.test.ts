@@ -4,7 +4,7 @@ import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-
 import { CapacityExceededError } from './codec';
 import { GpuMode } from './gpu';
 import { BYTES_PER_WORD, CodecBackend, packBytesToWords } from './gpu-codec';
-import { LsbCodec, buildPlan } from './lsb';
+import { DEFAULT_PIXEL_STRIDE, LsbCodec, buildPlan } from './lsb';
 import {
   createLsbCodec,
   GpuLsbCodec,
@@ -118,6 +118,39 @@ describe('CPU fallback parity', () => {
       CapacityExceededError,
     );
   });
+
+  it('matches LsbCodec with a pixel stride, in capacity, output and round trip', async () => {
+    const carrierImage = makeImage(64, 64, 3);
+    const options = { channelMasks: [1, 2, 3], pixelStride: 5 };
+    const codec = await createLsbCodec({ ...options, gpu: GpuMode.CPU });
+    const reference = new LsbCodec(options);
+    expect(codec.capacity(carrierImage)).toBe(reference.capacity(carrierImage));
+    const encoded = await codec.encode(carrierImage, payload);
+    expect(encoded.data).toEqual((await reference.encode(carrierImage, payload)).data);
+    expect(await codec.decode(encoded)).toEqual(payload);
+  });
+});
+
+describe('a codec with a pixel stride', () => {
+  it('runs on the CPU, since the kernels do not take a stride yet', () => {
+    const codec = new GpuLsbCodec({ minGpuBytes: 0, pixelStride: 2 }, fakeDevice);
+    const carrierImage = makeImage(64, 64, 4);
+    expect(codec.hasGpu).toBe(true);
+    expect(codec.backendFor(carrierImage)).toBe(CodecBackend.CPU);
+    expect(
+      new GpuLsbCodec({ minGpuBytes: 0, pixelStride: 1 }, fakeDevice).backendFor(carrierImage),
+    ).toBe(CodecBackend.GPU);
+  });
+
+  it('encodes on the CPU with the device present, byte for byte like LsbCodec', async () => {
+    // The stand-in device can't run anything, so this only passes if no call reaches it.
+    const options = { pixelStride: 3 };
+    const codec = new GpuLsbCodec({ ...options, minGpuBytes: 0 }, fakeDevice);
+    const carrierImage = makeImage(64, 64, 4);
+    const encoded = await codec.encode(carrierImage, payload);
+    expect(encoded.data).toEqual((await new LsbCodec(options).encode(carrierImage, payload)).data);
+    expect(await codec.decode(encoded)).toEqual(payload);
+  });
 });
 
 describe('block sizing (the host-side divisions)', () => {
@@ -169,7 +202,7 @@ describe('block sizing (the host-side divisions)', () => {
       [[255, 255, 255], 24, 4, 3],
     ];
     for (const [masks, slots, pixelsPerBlock, wordsPerBlock] of cases) {
-      expect(buildPlan(masks).slotChannel.length).toBe(slots);
+      expect(buildPlan(masks, DEFAULT_PIXEL_STRIDE).slotChannel.length).toBe(slots);
       expect(decodeBlockSizing(slots)).toEqual({ pixelsPerBlock, wordsPerBlock });
     }
   });
@@ -206,7 +239,9 @@ describe('maxGpuCarrierBytes', () => {
 describe('packing helpers', () => {
   it('flattenPlan interleaves channel and bit-plane per slot', () => {
     // masks [1, 2, 3] -> slots R/bit0, G/bit1, B/bit0, B/bit1
-    expect(Array.from(flattenPlan(buildPlan([1, 2, 3])))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
+    expect(Array.from(flattenPlan(buildPlan([1, 2, 3], DEFAULT_PIXEL_STRIDE)))).toEqual([
+      0, 0, 1, 1, 2, 0, 2, 1,
+    ]);
   });
 });
 
@@ -327,6 +362,12 @@ describe('option validation', () => {
   it('accepts a valid minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
     expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
+  });
+
+  it('rejects an invalid pixel stride, as LsbCodec does', () => {
+    for (const pixelStride of [0, -1, 1.5, NaN, Infinity]) {
+      expect(() => new GpuLsbCodec({ pixelStride }, null)).toThrow(RangeError);
+    }
   });
 });
 

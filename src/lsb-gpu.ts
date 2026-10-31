@@ -56,6 +56,7 @@ import {
   readPayloadExtent,
   BITS_PER_BYTE,
   DEFAULT_CHANNEL_MASKS,
+  DEFAULT_PIXEL_STRIDE,
   type EmbedPlan,
   type LsbOptions,
 } from './lsb';
@@ -702,7 +703,10 @@ export class GpuLsbCodec implements StegoCodec {
     // readPayloadExtent, which both backends call. The plan is rebuilt here (from
     // the same defaults) to drive the kernels.
     this.cpu = new LsbCodec(options);
-    this.plan = buildPlan(options.channelMasks ?? DEFAULT_CHANNEL_MASKS);
+    this.plan = buildPlan(
+      options.channelMasks ?? DEFAULT_CHANNEL_MASKS,
+      options.pixelStride ?? DEFAULT_PIXEL_STRIDE,
+    );
     this.framing = options.framing ?? Framing.FULL;
     const minGpuBytes = options.minGpuBytes ?? DEFAULT_MIN_GPU_BYTES;
     if (!Number.isFinite(minGpuBytes) || minGpuBytes < 0) {
@@ -749,7 +753,7 @@ export class GpuLsbCodec implements StegoCodec {
     // embed loop differs.
     assertValidPixelBuffer(carrierImage);
     const stream = addFraming(payload, this.framing);
-    if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
+    if (stream.length > storableBytes(carrierImage, this.plan)) {
       throw new CapacityExceededError(payload.length, this.cpu.capacity(carrierImage));
     }
     return encodeOnGpu(pipelines, carrierImage, stream, this.plan);
@@ -770,10 +774,11 @@ export class GpuLsbCodec implements StegoCodec {
    * window: at or above the {@link minGpuBytes} threshold (below which the round-trip
    * overhead is not worth it) and at or below {@link maxGpuCarrierBytes} (above which
    * the GPU path would overflow a `u32` bound or exceed the device's storage-buffer
-   * limit).
+   * limit). The kernels don't take a pixel stride yet, so a codec with one always
+   * runs on the CPU.
    */
   private pipelinesFor(carrierImage: PixelBuffer): LsbPipelines | null {
-    if (this.pipelines === null) {
+    if (this.pipelines === null || this.plan.pixelStride !== DEFAULT_PIXEL_STRIDE) {
       return null;
     }
     const carrierByteCount = carrierImage.data.length;
