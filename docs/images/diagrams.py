@@ -343,6 +343,45 @@ DIAGRAMS["bit-mapping-rgba.svg"] = document(
 )
 
 # ---------------------------------------------------------------------------
+# gpu-bit-mapping.md: the same stream with a pixel stride of 2
+# ---------------------------------------------------------------------------
+PIXEL_STRIDE = 2
+PIXEL_X0, PIXEL_STEP = 29, 106  # left edge of each pixel's R, G and B cells
+SLOT_W, SLOT_STEP = 28, 32
+
+
+def slot_x(pixel_index, channel):
+    return PIXEL_X0 + PIXEL_STEP * pixel_index + SLOT_STEP * channel
+
+
+strided = [
+    text((X0 + X0 + STEP * 8 + W) / 2, 24, "stream bits 0 to 8"),
+    bracket(X0, X0 + STEP * 8 + W, 36),
+]
+for k in range(9):
+    strided.append(box("hot", X0 + STEP * k, 48, W, 30, str(k), radius=4, title_cls="title mono"))
+for k in range(9):
+    order_index, slot = divmod(k, 3)
+    strided.append(arrow(cx(k), 80, slot_x(order_index * PIXEL_STRIDE, slot) + SLOT_W / 2, 166, hot=True))
+for p in range(6):
+    in_order = p % PIXEL_STRIDE == 0
+    for channel in range(3):
+        strided.append(box("neutral" if in_order else "neutral faded", slot_x(p, channel), 170, SLOT_W, 36, "RGB"[channel], radius=4))
+    x1, x2 = slot_x(p, 0), slot_x(p, 2) + SLOT_W
+    strided.append(bracket(x1, x2, 222, ticks_down=False))
+    strided.append(text((x1 + x2) / 2, 238, f"pixel {p}"))
+    strided.append(text((x1 + x2) / 2, 256, f"order index {p // PIXEL_STRIDE}" if in_order else "skipped"))
+strided.append(text(X0, 290, "With pixelStride 2, the stream's n-th pixel is pixel 2n. Pixels 1, 3 and 5 keep every bit.", anchor="start"))
+DIAGRAMS["bit-mapping-stride.svg"] = document(
+    680,
+    310,
+    "Which stream bit goes where: pixel stride 2",
+    "Stream bits 0 to 8 go into the lowest bit of R, G and B of pixels 0, 2 and 4, which are "
+    "order indexes 0, 1 and 2. Pixels 1, 3 and 5 are skipped and keep every bit.",
+    strided,
+)
+
+# ---------------------------------------------------------------------------
 # gpu-bit-mapping.md: the same rule on the CPU (one cursor) and the GPU (per worker)
 # ---------------------------------------------------------------------------
 GROUP_X = [57, 259, 461]  # left edge of each pixel's three slots

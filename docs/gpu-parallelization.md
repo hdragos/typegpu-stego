@@ -51,8 +51,9 @@ word to exactly one worker rules this out without locks or atomics.
 Each worker also needs to know which pixels are its own and which payload bits belong
 in them, without asking any other worker. It computes both from its index, with the
 formulas in [gpu-bit-mapping.md](gpu-bit-mapping.md). With RGB, pixels don't fit
-evenly into words, so a worker owns a block of 4 pixels instead, which is 3 words.
-The same guide explains why.
+evenly into words, so a worker owns a block of 4 pixels instead, which at the default
+stride is 3 words. With a pixel stride of 2 or more, the pixels the stream fills are
+far enough apart that no two share a word. The same guide explains both.
 
 ## The grid-stride loop
 
@@ -116,4 +117,5 @@ Two more details:
 - Neighboring extract workers read carrier words 32 apart, while neighboring embed
   workers read adjacent words. Spread-out reads combine less well, so extraction is
   likely the more memory-bound kernel. The benchmark times whole calls, so it can't
-  confirm this; if extraction ever lags, this is the first place to look.
+  confirm this; if extraction ever lags, this is the first place to look. A pixel
+  stride spreads both kernels' reads by the same factor.

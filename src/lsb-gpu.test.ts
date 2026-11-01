@@ -131,25 +131,18 @@ describe('CPU fallback parity', () => {
   });
 });
 
-describe('a codec with a pixel stride', () => {
-  it('runs on the CPU, since the kernels do not take a stride yet', () => {
-    const codec = new GpuLsbCodec({ minGpuBytes: 0, pixelStride: 2 }, fakeDevice);
-    const carrierImage = makeImage(64, 64, 4);
-    expect(codec.hasGpu).toBe(true);
-    expect(codec.backendFor(carrierImage)).toBe(CodecBackend.CPU);
-    expect(
-      new GpuLsbCodec({ minGpuBytes: 0, pixelStride: 1 }, fakeDevice).backendFor(carrierImage),
-    ).toBe(CodecBackend.GPU);
-  });
-
-  it('encodes on the CPU with the device present, byte for byte like LsbCodec', async () => {
-    // The stand-in device can't run anything, so this only passes if no call reaches it.
-    const options = { pixelStride: 3 };
-    const codec = new GpuLsbCodec({ ...options, minGpuBytes: 0 }, fakeDevice);
-    const carrierImage = makeImage(64, 64, 4);
-    const encoded = await codec.encode(carrierImage, payload);
-    expect(encoded.data).toEqual((await new LsbCodec(options).encode(carrierImage, payload)).data);
-    expect(await codec.decode(encoded)).toEqual(payload);
+describe('GPU path capacity guard', () => {
+  it('checks the capacity at the pixel stride before anything reaches the device', async () => {
+    // 16x16 = 256 pixels -> 86 in the order at stride 3 -> 32 storable bytes -> capacity 25.
+    // At stride 1 the capacity would be 89, so a 26-byte payload would reach the fake
+    // device and fail there instead.
+    const codec = new GpuLsbCodec({ minGpuBytes: 0, pixelStride: 3 }, fakeDevice);
+    const carrierImage = makeImage(16, 16, 4);
+    expect(codec.backendFor(carrierImage)).toBe(CodecBackend.GPU);
+    expect(codec.capacity(carrierImage)).toBe(25);
+    const rejection = codec.encode(carrierImage, new Uint8Array(26));
+    await expect(rejection).rejects.toBeInstanceOf(CapacityExceededError);
+    await expect(rejection).rejects.toMatchObject({ requiredBytes: 26, availableBytes: 25 });
   });
 });
 

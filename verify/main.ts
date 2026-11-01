@@ -5,8 +5,10 @@ import {
   createLsbCodec,
   LsbCodec,
   CodecBackend,
+  CapacityExceededError,
   createPixelBuffer,
   Framing,
+  pixelStrideToFill,
   type PixelBuffer,
   type ChannelCount,
 } from '../dist/index.js';
@@ -71,31 +73,38 @@ async function main() {
 
   const payload = new Uint8Array(Array.from({ length: 60 }, (_, i) => (i * 7 + 3) & 0xff));
 
-  const matrix: Array<[string, number, number, ChannelCount, readonly number[], Framing]> = [
-    ['RGBA default masks', 64, 64, 4, [1, 1, 1], Framing.FULL],
-    ['RGB  default masks', 64, 64, 3, [1, 1, 1], Framing.FULL],
-    ['RGBA masks [1,2,3]', 64, 64, 4, [1, 2, 3], Framing.FULL],
-    ['RGB  masks [1,2,3]', 64, 64, 3, [1, 2, 3], Framing.FULL],
-    ['RGBA all planes [255x3]', 64, 64, 4, [255, 255, 255], Framing.FULL],
-    ['RGB  all planes [255x3]', 64, 64, 3, [255, 255, 255], Framing.FULL],
-    ['RGBA red only [255,0,0]', 64, 64, 4, [255, 0, 0], Framing.FULL],
-    ['RGBA framing LENGTH', 64, 64, 4, [1, 1, 1], Framing.LENGTH],
-    ['RGBA framing RAW', 64, 64, 4, [1, 1, 1], Framing.RAW],
-    ['RGB  partial block 63x63', 63, 63, 3, [1, 1, 1], Framing.FULL],
-    ['RGB  partial block 65x31', 65, 31, 3, [1, 1, 1], Framing.FULL],
-    ['RGBA odd size 37x53', 37, 53, 4, [1, 1, 1], Framing.FULL],
-    ['RGBA large 512x512', 512, 512, 4, [1, 1, 1], Framing.FULL],
-    // Carriers that exceeded maxComputeWorkgroupsPerDimension before the kernels
-    // grid-strided. RGBA is one block per pixel, so 2048x2048 asked for 65,536
-    // workgroups against a 65,535 limit, and 2560x2160 asks for 86,400.
-    ['RGBA 2048x2048 (was over the dispatch limit)', 2048, 2048, 4, [1, 1, 1], Framing.FULL],
-    ['RGBA 2560x2160 (well over the limit)', 2560, 2160, 4, [1, 1, 1], Framing.FULL],
-  ];
+  // The last field, when present, is the pixel stride; without it, the codec's default.
+  const matrix: Array<[string, number, number, ChannelCount, readonly number[], Framing, number?]> =
+    [
+      ['RGBA default masks', 64, 64, 4, [1, 1, 1], Framing.FULL],
+      ['RGB  default masks', 64, 64, 3, [1, 1, 1], Framing.FULL],
+      ['RGBA masks [1,2,3]', 64, 64, 4, [1, 2, 3], Framing.FULL],
+      ['RGB  masks [1,2,3]', 64, 64, 3, [1, 2, 3], Framing.FULL],
+      ['RGBA all planes [255x3]', 64, 64, 4, [255, 255, 255], Framing.FULL],
+      ['RGB  all planes [255x3]', 64, 64, 3, [255, 255, 255], Framing.FULL],
+      ['RGBA red only [255,0,0]', 64, 64, 4, [255, 0, 0], Framing.FULL],
+      ['RGBA framing LENGTH', 64, 64, 4, [1, 1, 1], Framing.LENGTH],
+      ['RGBA framing RAW', 64, 64, 4, [1, 1, 1], Framing.RAW],
+      ['RGB  partial block 63x63', 63, 63, 3, [1, 1, 1], Framing.FULL],
+      ['RGB  partial block 65x31', 65, 31, 3, [1, 1, 1], Framing.FULL],
+      ['RGBA odd size 37x53', 37, 53, 4, [1, 1, 1], Framing.FULL],
+      ['RGBA large 512x512', 512, 512, 4, [1, 1, 1], Framing.FULL],
+      // Carriers that exceeded maxComputeWorkgroupsPerDimension before the kernels
+      // grid-strided. RGBA is one block per pixel, so 2048x2048 asked for 65,536
+      // workgroups against a 65,535 limit, and 2560x2160 asks for 86,400.
+      ['RGBA 2048x2048 (was over the dispatch limit)', 2048, 2048, 4, [1, 1, 1], Framing.FULL],
+      ['RGBA 2560x2160 (well over the limit)', 2560, 2160, 4, [1, 1, 1], Framing.FULL],
+      ['RGBA stride 2', 64, 64, 4, [1, 1, 1], Framing.FULL, 2],
+      ['RGB  stride 3, masks [1,2,3], partial block', 63, 63, 3, [1, 2, 3], Framing.FULL, 3],
+      ['RGBA stride 37, all planes [255x3]', 64, 64, 4, [255, 255, 255], Framing.FULL, 37],
+      ['RGBA stride 7, framing RAW', 64, 64, 4, [1, 1, 1], Framing.RAW, 7],
+      ['RGBA 2048x2048 stride 23', 2048, 2048, 4, [1, 1, 1], Framing.FULL, 23],
+    ];
 
-  for (const [name, w, h, channels, channelMasks, framing] of matrix) {
+  for (const [name, w, h, channels, channelMasks, framing, pixelStride] of matrix) {
     log(`=== ${name} ===`, 'head');
     const image = makeImage(w, h, channels);
-    const opts = { channelMasks, framing };
+    const opts = { channelMasks, framing, pixelStride };
     const cpu = new LsbCodec(opts);
     const gpuCodec = await createLsbCodec({ ...opts, minGpuBytes: 0 });
 
@@ -114,6 +123,20 @@ async function main() {
             break;
           }
         check('alpha byte-exact', alphaOk);
+      }
+      if (pixelStride !== undefined) {
+        let skippedOk = true;
+        for (let pixelIndex = 0; pixelIndex < w * h && skippedOk; pixelIndex++) {
+          if (pixelIndex % pixelStride === 0) continue;
+          for (let channel = 0; channel < channels; channel++) {
+            const byteIndex = pixelIndex * channels + channel;
+            if (gEnc.data[byteIndex] !== image.data[byteIndex]) {
+              skippedOk = false;
+              break;
+            }
+          }
+        }
+        check('pixels outside the order byte-exact', skippedOk);
       }
       let inputOk = true;
       for (let i = 0; i < image.data.length; i++)
@@ -154,6 +177,31 @@ async function main() {
     const gFull = await g.encode(image, full);
     check('exact-capacity encode matches CPU', eq(gFull.data, (await c.encode(image, full)).data));
     check('exact-capacity round-trip', eq(await g.decode(gFull), full));
+  } catch (err) {
+    check('no exception', false, String(err));
+  }
+
+  log('=== stride that fills the image ===', 'head');
+  try {
+    const image = makeImage(512, 512, 3);
+    const secret = new Uint8Array(4096).map((_, i) => (i * 29 + 5) & 0xff);
+    const pixelStride = pixelStrideToFill(image, secret.length);
+    log(`  pixelStrideToFill(512x512 RGB, 4 KiB): ${pixelStride}`);
+    const g = await createLsbCodec({ pixelStride, minGpuBytes: 0 });
+    const c = new LsbCodec({ pixelStride });
+    check('picks GPU backend', g.backendFor(image) === CodecBackend.GPU);
+    const gEnc = await g.encode(image, secret);
+    const cEnc = await c.encode(image, secret);
+    check('GPU encode === CPU encode', eq(gEnc.data, cEnc.data), firstDiff(gEnc.data, cEnc.data));
+    check('GPU round-trip', eq(await g.decode(gEnc), secret));
+    const nextStride = await createLsbCodec({ pixelStride: pixelStride + 1, minGpuBytes: 0 });
+    let fitsAtNextStride = true;
+    try {
+      await nextStride.encode(image, secret);
+    } catch (err) {
+      fitsAtNextStride = !(err instanceof CapacityExceededError);
+    }
+    check('the payload does not fit at the next stride', !fitsAtNextStride);
   } catch (err) {
     check('no exception', false, String(err));
   }

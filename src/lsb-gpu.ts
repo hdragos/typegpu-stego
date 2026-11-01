@@ -138,17 +138,23 @@ export interface BlockSizing {
 }
 
 /**
- * Size the embed block: how many pixels one worker handles. A block's first pixel
- * is a plain multiple of the worker index, so the kernel needs no division to find
- * it.
+ * Size the embed block: how many pixels, taken in the order the stream fills them,
+ * one worker handles. A block's first pixel is a plain multiple of the worker index,
+ * so the kernel needs no division to find it.
  *
- * Workers must never write the same word, and neighbouring pixels share words: the
- * two rulers here are measured in **bytes**, a `u32` word is 4 bytes and a pixel is
- * `carrierChannels` (3 or 4), so they coincide every `lcm(carrierChannels, 4)`
- * bytes. A block of that many bytes gives each worker whole words of its own:
+ * Workers must never write the same word. At a pixel stride of 1, neighbouring
+ * pixels share words: the two rulers here are measured in **bytes**, a `u32` word
+ * is 4 bytes and a pixel is `carrierChannels` (3 or 4), so they coincide every
+ * `lcm(carrierChannels, 4)` bytes. A block of that many bytes gives each worker
+ * whole words of its own:
  *
  * - RGBA (4): lcm(4, 4) = 4 bytes  -> 1 word, 1 pixel.
  * - RGB  (3): lcm(3, 4) = 12 bytes -> 3 words, 4 pixels.
+ *
+ * At a stride of 2 or more, pixels in the order never share a word. The kernel
+ * touches a pixel's first 3 bytes only, and the next pixel in the order starts 6 or
+ * more bytes after the first of them, so at least 4 bytes after the last. Any block
+ * size would do; keeping the same one keeps one code path.
  *
  * Note this depends only on the channel count, so there are just two possible
  * sizings — unlike {@link decodeBlockSizing}, which varies with the masks.
@@ -263,7 +269,12 @@ export function withByte(word: number, subIndex: number, byte: number): number {
  */
 const sharedParams = {
   slotsPerPixel: gpuData.u32,
-  carrierChannels: gpuData.u32,
+  /**
+   * How far apart, in bytes, the pixels in the order are: `pixelStride *
+   * carrierChannels`. A pixel's first byte is `orderIndex * pixelStrideBytes`.
+   */
+  pixelStrideBytes: gpuData.u32,
+  /** Pixels, in the order, per block. */
   pixelsPerBlock: gpuData.u32,
   /**
    * Total blocks of work in this dispatch. The grid-stride loop in each kernel
@@ -280,7 +291,7 @@ const sharedParams = {
  */
 const EncodeParams = gpuData.struct({
   ...sharedParams,
-  /** Pixels that hold stream bits: the only pixels the kernel visits. */
+  /** Pixels in the order that hold stream bits: the only pixels the kernel visits. */
   filledPixelCount: gpuData.u32,
   /** Total bits in the framed stream; slots at or past this keep the carrier's bit. */
   totalBits: gpuData.u32,
@@ -297,8 +308,8 @@ const DecodeParams = gpuData.struct({
   wordsPerBlock: gpuData.u32,
   /** Words in the output buffer — the bound the kernel clamps its writes to. */
   numWords: gpuData.u32,
-  /** Pixel and slot the first harvested bit lives in, both computed on the host. */
-  startPixel: gpuData.u32,
+  /** Order index and slot the first harvested bit lives in, both computed on the host. */
+  startOrderIndex: gpuData.u32,
   startSlot: gpuData.u32,
 });
 
@@ -324,12 +335,13 @@ const decodeLayout = tgpu.bindGroupLayout({
 });
 
 /**
- * Embed kernel — one worker per block of pixels (see {@link blockSizing}), striding
- * across the grid so that the number of workers never depends on the carrier size.
+ * Embed kernel — one worker per block of pixels, taken in the order the stream
+ * fills them (see {@link blockSizing}), striding across the grid so that the number
+ * of workers never depends on the carrier size.
  *
  * The output buffer starts as an upload of the carrier, so the kernel only edits
  * the bytes that change. For each pixel in its block, the worker finds the pixel's
- * first byte by multiplication, `globalPixelIndex * carrierChannels`, and
+ * first byte by multiplication, `orderIndex * pixelStrideBytes`, and
  * read-modify-writes its words. No two workers' pixels share a word (see
  * {@link blockSizing}), so each worker is the sole writer of every word it touches,
  * and no other worker can interleave — the reason no atomics are needed. Alpha is
@@ -355,7 +367,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
     blockIndex < params.blockCount;
     blockIndex += totalWorkerCount
   ) {
-    const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
+    const blockFirstOrderIndex = blockIndex * params.pixelsPerBlock;
 
     // Walk this block's pixels and their embeddable channels. Every index is a
     // multiplication off the block origin, so no division is ever needed. The
@@ -365,12 +377,12 @@ const encodeKernel = tgpu['~unstable'].computeFn({
       localPixelIndex < params.pixelsPerBlock;
       localPixelIndex++
     ) {
-      const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
+      const orderIndex = blockFirstOrderIndex + localPixelIndex;
       // The last block can run past the stream's last pixel.
-      if (globalPixelIndex >= params.filledPixelCount) {
+      if (orderIndex >= params.filledPixelCount) {
         continue;
       }
-      const pixelFirstByteIndex = globalPixelIndex * params.carrierChannels;
+      const pixelFirstByteIndex = orderIndex * params.pixelStrideBytes;
 
       for (let channel = gpuData.u32(0); channel < gpuData.u32(EMBEDDABLE_CHANNELS); channel++) {
         const globalByteIndex = pixelFirstByteIndex + channel;
@@ -385,7 +397,7 @@ const encodeKernel = tgpu['~unstable'].computeFn({
           if (encodeLayout.$.plan[gpuData.u32(2) * slot]! !== channel) {
             continue;
           }
-          const streamBitIndex = globalPixelIndex * params.slotsPerPixel + slot;
+          const streamBitIndex = orderIndex * params.slotsPerPixel + slot;
           if (streamBitIndex >= params.totalBits) {
             continue;
           }
@@ -413,11 +425,13 @@ const encodeKernel = tgpu['~unstable'].computeFn({
  * {@link decodeBlockSizing}), sole writer of that block's output words, striding
  * across the grid on the same principle as the embed kernel.
  *
- * The host supplies the pixel/slot of the first harvested bit, so for each block
- * the worker starts at `startPixel + blockIndex * pixelsPerBlock` (multiplication,
- * no division) and walks the slot sequence forward, rolling to the next pixel when
- * the current pixel's slots run out — the same cursor as `extractBytes` in
- * `lsb.ts`. The cursor is re-derived per block, never carried between them.
+ * The host supplies the order index and slot of the first harvested bit, so for
+ * each block the worker starts at `startOrderIndex + blockIndex * pixelsPerBlock`
+ * (multiplication, no division) and walks the slot sequence forward, rolling to the
+ * next pixel in the order when the current pixel's slots run out — the same cursor
+ * as `extractBytes` in `lsb.ts`. A pixel's bytes start at `orderIndex *
+ * pixelStrideBytes`, so the pixel stride costs one multiplication. The cursor is
+ * re-derived per block, never carried between them.
  */
 const decodeKernel = tgpu['~unstable'].computeFn({
   in: {
@@ -436,7 +450,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
   ) {
     const blockFirstWordIndex = blockIndex * params.wordsPerBlock;
 
-    let globalPixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
+    let orderIndex = params.startOrderIndex + blockIndex * params.pixelsPerBlock;
     let slot = params.startSlot;
 
     for (
@@ -459,7 +473,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
         ) {
           const channel = decodeLayout.$.plan[gpuData.u32(2) * slot]!;
           const plane = decodeLayout.$.plan[gpuData.u32(2) * slot + gpuData.u32(1)]!;
-          const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
+          const carrierByteIndex = orderIndex * params.pixelStrideBytes + channel;
           const carrierByte = byteOfWord(
             decodeLayout.$.carrier[carrierByteIndex >> gpuData.u32(2)]!,
             carrierByteIndex & gpuData.u32(3),
@@ -470,7 +484,7 @@ const decodeKernel = tgpu['~unstable'].computeFn({
           slot = slot + gpuData.u32(1);
           if (slot >= params.slotsPerPixel) {
             slot = gpuData.u32(0);
-            globalPixelIndex = globalPixelIndex + gpuData.u32(1);
+            orderIndex = orderIndex + gpuData.u32(1);
           }
         }
         word = withByte(word, subByteIndex, byte);
@@ -510,6 +524,18 @@ function buildLsbPipelines(device: GPUDevice): LsbPipelines {
 }
 
 /**
+ * How far apart, in bytes, the pixels in the order are: `pixelStride * carrierChannels`.
+ * It's a `u32` uniform, and a stride can be any safe integer, so the stride is capped
+ * at the pixel count. That changes nothing, since a stride at or past the pixel count
+ * reaches pixel 0 only either way. Capped, the value is at most the carrier's byte
+ * length, which {@link maxGpuCarrierBytes} keeps within a `u32`.
+ */
+function pixelStrideBytes(carrierImage: PixelBuffer, plan: EmbedPlan): number {
+  const pixelCount = carrierImage.width * carrierImage.height;
+  return Math.min(plan.pixelStride, pixelCount) * carrierImage.channels;
+}
+
+/**
  * Embed `stream` into `carrierImage` on the GPU. The output buffer starts as an upload
  * of the carrier, and the kernel edits it in place, visiting only the pixels the
  * stream reaches. Every buffer the call creates is destroyed when it ends, whether it
@@ -528,8 +554,8 @@ async function encodeOnGpu(
   const planWords = flattenPlan(plan);
   const slotsPerPixel = plan.slotChannel.length;
   const totalBits = stream.length * BITS_PER_BYTE;
-  // The pixels that hold stream bits. The capacity check has already made sure
-  // they're all inside the image.
+  // The pixels in the order that hold stream bits. The capacity check has already made
+  // sure they're all inside the image.
   const filledPixelCount = Math.ceil(totalBits / slotsPerPixel);
   const { pixelsPerBlock } = blockSizing(carrierImage.channels);
   const blockCount = Math.ceil(filledPixelCount / pixelsPerBlock);
@@ -562,7 +588,7 @@ async function encodeOnGpu(
       root
         .createBuffer(EncodeParams, {
           slotsPerPixel,
-          carrierChannels: carrierImage.channels,
+          pixelStrideBytes: pixelStrideBytes(carrierImage, plan),
           pixelsPerBlock,
           blockCount,
           filledPixelCount,
@@ -618,7 +644,7 @@ async function decodeOnGpu(
 
   // The one division decode needs, done here in JS where it is exact.
   const startBit = startByte * BITS_PER_BYTE;
-  const startPixel = Math.floor(startBit / slotsPerPixel);
+  const startOrderIndex = Math.floor(startBit / slotsPerPixel);
   const startSlot = startBit % slotsPerPixel;
 
   return withCallBuffers(async (track) => {
@@ -639,12 +665,12 @@ async function decodeOnGpu(
       root
         .createBuffer(DecodeParams, {
           slotsPerPixel,
-          carrierChannels: carrierImage.channels,
-          wordsPerBlock,
+          pixelStrideBytes: pixelStrideBytes(carrierImage, plan),
           pixelsPerBlock,
-          numWords,
           blockCount,
-          startPixel,
+          wordsPerBlock,
+          numWords,
+          startOrderIndex,
           startSlot,
         })
         .$usage('uniform'),
@@ -774,11 +800,10 @@ export class GpuLsbCodec implements StegoCodec {
    * window: at or above the {@link minGpuBytes} threshold (below which the round-trip
    * overhead is not worth it) and at or below {@link maxGpuCarrierBytes} (above which
    * the GPU path would overflow a `u32` bound or exceed the device's storage-buffer
-   * limit). The kernels don't take a pixel stride yet, so a codec with one always
-   * runs on the CPU.
+   * limit).
    */
   private pipelinesFor(carrierImage: PixelBuffer): LsbPipelines | null {
-    if (this.pipelines === null || this.plan.pixelStride !== DEFAULT_PIXEL_STRIDE) {
+    if (this.pipelines === null) {
       return null;
     }
     const carrierByteCount = carrierImage.data.length;

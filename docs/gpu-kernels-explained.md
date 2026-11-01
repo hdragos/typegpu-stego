@@ -34,8 +34,9 @@ payload bits belong in each, sets them, and writes the byte back.
 
 The embed kernel has no `carrier` buffer. The host uploads the image straight into
 the output buffer, so before the kernel runs, the output already is the image.
-Anything the kernel doesn't change keeps its value: alpha, and everything past the
-stream. The kernel only edits the pixels the stream reaches.
+Anything the kernel doesn't change keeps its value: alpha, the pixels the stride
+skips, and everything past the stream. The kernel only edits the pixels the stream
+reaches.
 
 A separate carrier buffer would cost a second image-sized buffer, and a copy of every
 word, only for the kernel to leave most of them alone.
@@ -54,15 +55,22 @@ check.
 ### Find the pixel
 
 ```ts
-const blockFirstPixelIndex = blockIndex * params.pixelsPerBlock;
+const blockFirstOrderIndex = blockIndex * params.pixelsPerBlock;
 ...
-const globalPixelIndex = blockFirstPixelIndex + localPixelIndex;
-if (globalPixelIndex >= params.filledPixelCount) continue;
-const pixelFirstByteIndex = globalPixelIndex * params.carrierChannels;
+const orderIndex = blockFirstOrderIndex + localPixelIndex;
+if (orderIndex >= params.filledPixelCount) continue;
+const pixelFirstByteIndex = orderIndex * params.pixelStrideBytes;
 ```
 
-A block is `pixelsPerBlock` pixels, so each pixel's index is a multiplication and an
-addition away from the block index, and its first byte is one more multiplication.
+A block is `pixelsPerBlock` pixels in the order the stream fills them, so each pixel's
+`orderIndex` is a multiplication and an addition away from the block index. The host
+computes `pixelStrideBytes`, `pixelStride * carrierChannels`, so finding the pixel's
+first byte is one more multiplication, whatever the stride.
+
+Walking the order is what keeps division out of the kernel. A worker that started
+from image pixels instead would need `globalPixelIndex / pixelStride` to find each
+pixel's place in the stream, and would visit every skipped pixel on the way.
+
 The guard skips pixels past the end of the stream, which the last block can reach,
 because the block count is rounded up.
 
@@ -74,16 +82,16 @@ const globalWordIndex = globalByteIndex >> 2;
 let byte = byteOfWord(output[globalWordIndex], globalByteIndex & 3);
 ```
 
-The byte offset multiplies by `carrierChannels`, 3 or 4, not by
+`pixelStrideBytes` is a multiple of `carrierChannels`, 3 or 4, not of
 `EMBEDDABLE_CHANNELS`, so the same code handles RGB and RGBA. `>> 2` and `& 3` split
-the offset into a word and a byte within it.
+the byte offset into a word and a byte within it.
 
 ### Set the payload bits
 
 ```ts
 for (slot = 0 .. slotsPerPixel) {
   if (plan[2 * slot] !== channel) continue;
-  const streamBitIndex = globalPixelIndex * params.slotsPerPixel + slot;
+  const streamBitIndex = orderIndex * params.slotsPerPixel + slot;
   if (streamBitIndex >= params.totalBits) continue;
 
   const streamByteIndex = streamBitIndex >> 3;
@@ -128,18 +136,20 @@ _n_ directly would take `floor(n / slotsPerPixel)`, the division the kernels avo
 extract keeps a cursor and moves it one slot at a time:
 
 ```ts
-let globalPixelIndex = params.startPixel + blockIndex * params.pixelsPerBlock;
+let orderIndex = params.startOrderIndex + blockIndex * params.pixelsPerBlock;
 let slot = params.startSlot;
 ...
 slot = slot + 1;
 if (slot >= params.slotsPerPixel) {
   slot = 0;
-  globalPixelIndex = globalPixelIndex + 1;
+  orderIndex = orderIndex + 1;
 }
 ```
 
 The cursor belongs to one worker and starts from its block index, so extraction stays
-parallel. The CPU's `extractBytes` walks the same cursor over the whole payload.
+parallel. It counts pixels in the order, like the embed kernel, so moving to the next
+pixel is an addition whatever the stride. The CPU's `extractBytes` walks the same
+cursor over the whole payload.
 
 ### Where the cursor starts
 
@@ -148,12 +158,13 @@ The host computes the start, the only division in decode, and passes it to the k
 as a uniform:
 
 ```
-startPixel = floor(startByte * 8 / slotsPerPixel)
-startSlot  = (startByte * 8) mod slotsPerPixel
+startOrderIndex = floor(startByte * 8 / slotsPerPixel)
+startSlot       = (startByte * 8) mod slotsPerPixel
 ```
 
 With RGBA, the default masks and the 7-byte FULL header (56 bits), the payload starts
-at pixel 18, slot 2. Its first byte comes from these slots:
+at order index 18, slot 2. At the default stride, that's pixel 18, and the payload's
+first byte comes from these slots:
 
 ![Payload byte 0 comes from B of pixel 18, R, G and B of pixels 19 and 20, and R of pixel 21](images/decode-harvest.svg)
 
@@ -162,15 +173,16 @@ at pixel 18, slot 2. Its first byte comes from these slots:
 ```ts
 const channel = plan[2 * slot];
 const plane = plan[2 * slot + 1];
-const carrierByteIndex = globalPixelIndex * params.carrierChannels + channel;
+const carrierByteIndex = orderIndex * params.pixelStrideBytes + channel;
 const carrierByte = byteOfWord(carrier[carrierByteIndex >> 2], carrierByteIndex & 3);
 const carrierBit = (carrierByte >> plane) & 1;
 byte = byte | (carrierBit << (7 - bitFromMsb));
 ```
 
-The bit at `plane` goes into the output byte, most significant first, in the order
-embed wrote it. Each finished byte goes into the word with `withByte`, and each
-finished word is written once:
+The pixel's first byte is the same multiplication as in the embed kernel. The bit at
+`plane` goes into the output byte, most significant first, in the order embed wrote
+it. Each finished byte goes into the word with `withByte`, and each finished word is
+written once:
 
 ```ts
 if (globalWordIndex < params.numWords) {
@@ -180,22 +192,23 @@ if (globalWordIndex < params.numWords) {
 
 ### Details
 
-- Every block starts at the same slot. Block 1 starts at pixel 18 + 32 = 50, slot 2,
-  like block 0, because `pixelsPerBlock` comes from `lcm(slotsPerPixel, 32)`: 32
-  pixels of 3 slots make 96 bits, exactly 3 output words.
+- Every block starts at the same slot. Block 1 starts at order index 18 + 32 = 50,
+  slot 2, like block 0, because `pixelsPerBlock` comes from `lcm(slotsPerPixel, 32)`:
+  32 pixels of 3 slots make 96 bits, exactly 3 output words.
 - Extract needs no end bound, so `DecodeParams` has no `totalBits`. The host sizes the
   output to the payload, and the readback keeps exactly the payload's bytes.
 
 ## The two kernels side by side
 
-|                      | embed                                        | extract                                      |
-| -------------------- | -------------------------------------------- | -------------------------------------------- |
-| question             | which payload bits go into my carrier bytes? | which carrier bits make up my payload bytes? |
-| a worker owns        | a block of pixels                            | a block of payload words                     |
-| positions come from  | a formula, per pixel                         | a cursor, one slot at a time                 |
-| block size           | `lcm(carrierChannels, 4)` bytes of pixels    | `lcm(slotsPerPixel, 32)` bits                |
-| starts at            | the image's first pixel                      | after the header (`startPixel`, `startSlot`) |
-| end bound            | `filledPixelCount` and `totalBits`           | none; the readback is sized to the payload   |
-| the output starts as | the image, so alpha and the tail survive     | nothing; every output bit is written         |
-| alpha                | never visited                                | never read                                   |
-| header               | added on the host before the dispatch        | read and checked on the CPU first            |
+|                      | embed                                                    | extract                                           |
+| -------------------- | -------------------------------------------------------- | ------------------------------------------------- |
+| question             | which payload bits go into my carrier bytes?             | which carrier bits make up my payload bytes?      |
+| a worker owns        | a block of pixels in the order                           | a block of payload words                          |
+| positions come from  | a formula, per pixel                                     | a cursor, one slot at a time                      |
+| block size           | `lcm(carrierChannels, 4)` bytes of pixels                | `lcm(slotsPerPixel, 32)` bits                     |
+| starts at            | the stream's first pixel                                 | after the header (`startOrderIndex`, `startSlot`) |
+| end bound            | `filledPixelCount` and `totalBits`                       | none; the readback is sized to the payload        |
+| the output starts as | the image, so skipped pixels, alpha and the tail survive | nothing; every output bit is written              |
+| pixel stride         | `orderIndex * pixelStrideBytes`                          | the same multiplication                           |
+| alpha                | never visited                                            | never read                                        |
+| header               | added on the host before the dispatch                    | read and checked on the CPU first                 |
