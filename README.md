@@ -100,8 +100,6 @@ Things to know:
   masks (three slots per pixel), a slot stride of 3 or 6 only ever reaches red. That
   amounts to a narrower mask, and stands out statistically. The codec allows it, and
   `slotStrideToFill` can return one.
-- **For now, it runs on the CPU.** A codec with a slot stride other than 1 runs on
-  the CPU even when a GPU is available. The output is the same.
 
 ## Design
 

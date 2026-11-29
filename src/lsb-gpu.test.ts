@@ -4,12 +4,14 @@ import { createPixelBuffer, type PixelBuffer, type ChannelCount } from './pixel-
 import { CapacityExceededError } from './codec';
 import { GpuMode } from './gpu';
 import { BYTES_PER_WORD, CodecBackend, packBytesToWords } from './gpu-codec';
-import { LsbCodec, buildPlan } from './lsb';
+import { LsbCodec, buildPlan, splitSlotStride } from './lsb';
 import {
   createLsbCodec,
   GpuLsbCodec,
   blockSizing,
+  cappedSlotStride,
   decodeBlockSizing,
+  pixelsPerBlockUniform,
   flattenPlan,
   byteOfWord,
   bitOfByte,
@@ -121,41 +123,14 @@ describe('CPU fallback parity', () => {
 });
 
 describe('block sizing (the host-side divisions)', () => {
-  it('aligns RGBA to one word per pixel', () => {
-    expect(blockSizing(4)).toEqual({ wordsPerBlock: 1, pixelsPerBlock: 1 });
-  });
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const lcm = (a: number, b: number) => (a * b) / gcd(a, b);
+  const SLOT_STRIDES = [1, 2, 3, 4, 5, 6, 7, 8, 12, 24, 25, 97, 1000];
 
-  it('aligns RGB on the 12-byte least common multiple', () => {
-    expect(blockSizing(3)).toEqual({ wordsPerBlock: 3, pixelsPerBlock: 4 });
-  });
-
-  it('always spans a whole number of words and pixels', () => {
-    for (const channels of [3, 4] as const) {
-      const { wordsPerBlock, pixelsPerBlock } = blockSizing(channels);
-      expect(wordsPerBlock * BYTES_PER_WORD).toBe(pixelsPerBlock * channels);
-      expect(Number.isInteger(wordsPerBlock)).toBe(true);
-      expect(Number.isInteger(pixelsPerBlock)).toBe(true);
-    }
-  });
-
-  it('sizes both blocks as a least common multiple', () => {
-    // The block exists because two rulers over the same data only coincide at
-    // their LCM: bytes (word vs pixel) for embed, bits (word vs pixel) for extract.
-    const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-    const lcm = (a: number, b: number) => (a * b) / gcd(a, b);
-
-    for (const carrierChannels of [3, 4] as const) {
-      const { wordsPerBlock, pixelsPerBlock } = blockSizing(carrierChannels);
-      expect(wordsPerBlock * BYTES_PER_WORD).toBe(lcm(carrierChannels, BYTES_PER_WORD));
-      expect(pixelsPerBlock * carrierChannels).toBe(lcm(carrierChannels, BYTES_PER_WORD));
-    }
-
-    // slotsPerPixel is set by the channel masks, so extract blocks vary with them.
-    for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {
-      const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
-      expect(wordsPerBlock * 32).toBe(lcm(slotsPerPixel, 32));
-      expect(pixelsPerBlock * slotsPerPixel).toBe(lcm(slotsPerPixel, 32));
-    }
+  it('keeps the embed block sizes of slotStride 1: a pixel for RGBA, 4 pixels for RGB', () => {
+    expect(blockSizing(4, 3, 1)).toEqual({ bitsPerBlock: 3, wordsPerBlock: 1, pixelsPerBlock: 1 });
+    expect(blockSizing(3, 3, 1)).toEqual({ bitsPerBlock: 12, wordsPerBlock: 3, pixelsPerBlock: 4 });
+    expect(blockSizing(4, 4, 1)).toEqual({ bitsPerBlock: 4, wordsPerBlock: 1, pixelsPerBlock: 1 });
   });
 
   it('derives decode block size from the channel masks', () => {
@@ -170,17 +145,136 @@ describe('block sizing (the host-side divisions)', () => {
     ];
     for (const [masks, slots, pixelsPerBlock, wordsPerBlock] of cases) {
       expect(buildPlan(masks, 1).slotChannel.length).toBe(slots);
-      expect(decodeBlockSizing(slots)).toEqual({ pixelsPerBlock, wordsPerBlock });
+      const bitsPerBlock = wordsPerBlock * 32;
+      expect(decodeBlockSizing(slots, 1)).toEqual({ bitsPerBlock, pixelsPerBlock, wordsPerBlock });
     }
   });
 
-  it('sizes decode blocks to fill whole output words', () => {
-    // Every slot count a plan can produce (1 bit .. all 8 planes of R, G and B).
+  it('sizes blocks for a slot stride as the guide works them out', () => {
+    // Default masks at 7, RGB: 3 bits span 7 pixels, 21 bytes; lcm(21, 4) = 84 bytes.
+    expect(blockSizing(3, 3, 7)).toEqual({
+      bitsPerBlock: 12,
+      wordsPerBlock: 21,
+      pixelsPerBlock: 28,
+    });
+    expect(blockSizing(4, 3, 7)).toEqual({ bitsPerBlock: 3, wordsPerBlock: 7, pixelsPerBlock: 7 });
+    // 3 shares a factor with 3 slots, so 1 bit spans 1 pixel.
+    expect(blockSizing(3, 3, 3)).toEqual({ bitsPerBlock: 4, wordsPerBlock: 3, pixelsPerBlock: 4 });
+    expect(decodeBlockSizing(3, 7)).toEqual({
+      bitsPerBlock: 96,
+      wordsPerBlock: 3,
+      pixelsPerBlock: 224,
+    });
+    // Masks [1, 2, 3] at 6: 2 bits span 3 pixels, and lcm(32, 2) = 32.
+    expect(decodeBlockSizing(4, 6)).toEqual({
+      bitsPerBlock: 32,
+      wordsPerBlock: 1,
+      pixelsPerBlock: 48,
+    });
+  });
+
+  it('makes every embed block the fewest bits that span whole pixels and whole words', () => {
+    for (const carrierChannels of [3, 4] as const) {
+      for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {
+        for (const slotStride of SLOT_STRIDES) {
+          const sizing = blockSizing(carrierChannels, slotsPerPixel, slotStride);
+          expect(sizing.bitsPerBlock * slotStride).toBe(sizing.pixelsPerBlock * slotsPerPixel);
+          expect(sizing.pixelsPerBlock * carrierChannels).toBe(
+            sizing.wordsPerBlock * BYTES_PER_WORD,
+          );
+          for (let fewerBits = 1; fewerBits < sizing.bitsPerBlock; fewerBits++) {
+            const slots = fewerBits * slotStride;
+            const wholePixels = slots % slotsPerPixel === 0;
+            const wholeWords = ((slots / slotsPerPixel) * carrierChannels) % BYTES_PER_WORD === 0;
+            expect(wholePixels && wholeWords).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  it('makes every decode block lcm(32, slotsPerPixel / gcd(slotsPerPixel, slotStride)) bits', () => {
     for (let slotsPerPixel = 1; slotsPerPixel <= 24; slotsPerPixel++) {
-      const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel);
-      expect(pixelsPerBlock * slotsPerPixel).toBe(wordsPerBlock * 32);
-      expect(Number.isInteger(wordsPerBlock)).toBe(true);
-      expect(wordsPerBlock).toBeGreaterThan(0);
+      for (const slotStride of SLOT_STRIDES) {
+        const sizing = decodeBlockSizing(slotsPerPixel, slotStride);
+        const wholePixelBits = slotsPerPixel / gcd(slotsPerPixel, slotStride);
+        expect(sizing.bitsPerBlock).toBe(lcm(32, wholePixelBits));
+        expect(sizing.bitsPerBlock).toBe(sizing.wordsPerBlock * 32);
+        expect(sizing.bitsPerBlock * slotStride).toBe(sizing.pixelsPerBlock * slotsPerPixel);
+      }
+    }
+  });
+
+  it('gives each embed worker words that no other worker writes', () => {
+    // Follow the rule itself, stream bit j into global slot j * slotStride, for the
+    // bits of the first blocks: each block starts at slot 0 of its first pixel, and
+    // every bit lands in one of its own words.
+    for (const carrierChannels of [3, 4] as const) {
+      for (const masks of [
+        [1, 1, 1],
+        [1, 2, 3],
+        [7, 0, 3],
+        [255, 255, 255],
+        [0, 0, 1],
+      ]) {
+        const plan = buildPlan(masks, 1);
+        const slotsPerPixel = plan.slotChannel.length;
+        for (const slotStride of SLOT_STRIDES) {
+          const sizing = blockSizing(carrierChannels, slotsPerPixel, slotStride);
+          for (let blockIndex = 0; blockIndex < 3; blockIndex++) {
+            const blockFirstBitIndex = blockIndex * sizing.bitsPerBlock;
+            const blockFirstSlot = blockIndex * sizing.pixelsPerBlock * slotsPerPixel;
+            expect(blockFirstBitIndex * slotStride).toBe(blockFirstSlot);
+            for (let bit = 0; bit < sizing.bitsPerBlock; bit++) {
+              const globalSlotIndex = (blockFirstBitIndex + bit) * slotStride;
+              const globalPixelIndex = Math.floor(globalSlotIndex / slotsPerPixel);
+              const channel = plan.slotChannel[globalSlotIndex % slotsPerPixel]!;
+              const globalByteIndex = globalPixelIndex * carrierChannels + channel;
+              const globalWordIndex = Math.floor(globalByteIndex / BYTES_PER_WORD);
+              expect(Math.floor(globalWordIndex / sizing.wordsPerBlock)).toBe(blockIndex);
+            }
+          }
+        }
+      }
+    }
+  });
+});
+
+describe('slot stride uniforms', () => {
+  it('caps the slot stride at the total slot count, where it reaches only slot 0 anyway', () => {
+    expect(cappedSlotStride(7, 30000)).toBe(7);
+    expect(cappedSlotStride(29999, 30000)).toBe(29999);
+    expect(cappedSlotStride(30000, 30000)).toBe(30000);
+    expect(cappedSlotStride(30001, 30000)).toBe(30000);
+    expect(cappedSlotStride(Number.MAX_SAFE_INTEGER, 30000)).toBe(30000);
+  });
+
+  it('caps pixelsPerBlock at the pixel count', () => {
+    expect(pixelsPerBlockUniform(28, 10000)).toBe(28);
+    expect(pixelsPerBlockUniform(10000, 10000)).toBe(10000);
+    expect(pixelsPerBlockUniform(40000, 10000)).toBe(10000);
+  });
+
+  it('keeps every value the kernels derive from the slot stride within a u32', () => {
+    // The largest GPU carrier: an RGB image just under the u32 bit bound, with all 24
+    // planes selected, which is the most slots a byte can have (8).
+    const maxU32 = 0xffffffff;
+    const pixelCount = Math.floor(Math.floor(maxU32 / 8) / 3);
+    const totalSlots = pixelCount * 24;
+    for (const slotStride of [1, 7, 25, totalSlots - 1, totalSlots, Number.MAX_SAFE_INTEGER]) {
+      const capped = cappedSlotStride(slotStride, totalSlots);
+      const { slotStrideWholePixels, slotStrideLeftoverSlots } = splitSlotStride(capped, 24);
+      expect(slotStrideWholePixels).toBeLessThanOrEqual(pixelCount);
+      expect(slotStrideLeftoverSlots).toBeLessThan(24);
+      // The furthest the cursor gets before a bit uses it: the last pixel, one step on,
+      // and a carry.
+      expect((pixelCount + slotStrideWholePixels) * 3).toBeLessThanOrEqual(maxU32);
+      for (const sizing of [blockSizing(3, 24, capped), decodeBlockSizing(24, capped)]) {
+        expect(pixelsPerBlockUniform(sizing.pixelsPerBlock, pixelCount)).toBeLessThanOrEqual(
+          maxU32,
+        );
+        expect(sizing.bitsPerBlock).toBeLessThanOrEqual(32 * 24);
+      }
     }
   });
 });
@@ -275,6 +369,14 @@ describe('kernels compile to WGSL', () => {
     }
   });
 
+  it('moves the cursor by the slot stride split on the host, never dividing', () => {
+    for (const wgsl of [encode, decode]) {
+      expect(wgsl).toContain('slotStrideWholePixels');
+      expect(wgsl).toContain('slotStrideLeftoverSlots');
+      expect(wgsl).not.toMatch(/ [/%] /);
+    }
+  });
+
   it('keeps every index unsigned', () => {
     // A stray i32 counter would force lossy i32(u32) casts on the params.
     for (const wgsl of [encode, decode]) {
@@ -331,29 +433,26 @@ describe('option validation', () => {
 });
 
 describe('slot stride on GpuLsbCodec', () => {
-  it('runs on the CPU while the kernels do not handle slot strides', () => {
+  it('uses the GPU with any slot stride', () => {
     const image = makeImage(64, 64, 4);
-    expect(new GpuLsbCodec({ minGpuBytes: 0, slotStride: 7 }, fakeDevice).backendFor(image)).toBe(
-      CodecBackend.CPU,
-    );
-    expect(new GpuLsbCodec({ minGpuBytes: 0, slotStride: 1 }, fakeDevice).backendFor(image)).toBe(
-      CodecBackend.GPU,
-    );
-  });
-
-  it('produces the same output as LsbCodec, and round-trips', async () => {
-    const image = makeImage(64, 64, 4);
-    const codec = new GpuLsbCodec({ minGpuBytes: 0, slotStride: 7 }, fakeDevice);
-    const encoded = await codec.encode(image, payload);
-    expect(encoded.data).toEqual(
-      (await new LsbCodec({ slotStride: 7 }).encode(image, payload)).data,
-    );
-    expect(await codec.decode(encoded)).toEqual(payload);
+    for (const slotStride of [1, 2, 3, 7, 1000, Number.MAX_SAFE_INTEGER]) {
+      const codec = new GpuLsbCodec({ minGpuBytes: 0, slotStride }, fakeDevice);
+      expect(codec.backendFor(image)).toBe(CodecBackend.GPU);
+    }
   });
 
   it('rejects an invalid slotStride before any GPU setup', () => {
     expect(() => new GpuLsbCodec({ slotStride: 0 }, fakeDevice)).toThrow(RangeError);
     expect(() => new GpuLsbCodec({ slotStride: 2.5 }, null)).toThrow(RangeError);
+  });
+
+  it('matches LsbCodec on the CPU fallback', async () => {
+    const image = makeImage(64, 64, 4);
+    const codec = new GpuLsbCodec({ slotStride: 7 }, null);
+    const encoded = await codec.encode(image, payload);
+    const expected = await new LsbCodec({ slotStride: 7 }).encode(image, payload);
+    expect(encoded.data).toEqual(expected.data);
+    expect(await codec.decode(encoded)).toEqual(payload);
   });
 });
 

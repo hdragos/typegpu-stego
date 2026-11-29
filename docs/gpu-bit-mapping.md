@@ -118,9 +118,6 @@ carries into the next one. Both the slot and the leftover are below `slotsPerPix
 so one carry is always enough. With the default masks and a `slotStride` of 7, that's
 2 pixels and 1 slot per bit.
 
-The GPU kernels don't handle slot strides yet, so a codec with a `slotStride` other
-than 1 runs on the CPU.
-
 ## The same rule on the CPU and on the GPU
 
 ![The CPU walks the stream with one cursor; each GPU worker computes the bits of its own pixel](images/cpu-vs-gpu-mapping.svg)
