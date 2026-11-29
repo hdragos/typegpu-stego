@@ -29,6 +29,12 @@ image or buffer.
 | `pixelFirstByteIndex`                           | where the current pixel starts: `globalPixelIndex * carrierChannels`, which the CPU keeps as a running total   |
 | `filledPixelCount`                              | when encoding: how many pixels the stream reaches                                                              |
 | `slot`, `channel`, `plane`                      | a slot of the pixel, and the channel and bit-plane it points to                                                |
+| `slotsPerPixel`                                 | how many slots each pixel has: the bit-planes the channel masks select                                         |
+| `globalSlotIndex`                               | a slot's position in the image: `globalPixelIndex * slotsPerPixel + slot`                                      |
+| `totalSlots`                                    | how many slots the image has: `width * height * slotsPerPixel`                                                 |
+| `slotStride`                                    | the distance between the slots the stream uses: stream bit `j` goes into global slot `j * slotStride`          |
+| `slotStrideWholePixels`                         | the whole pixels in a slot stride: `floor(slotStride / slotsPerPixel)`, worked out once, on the host           |
+| `slotStrideLeftoverSlots`                       | the slots of a slot stride left over after those whole pixels: `slotStride mod slotsPerPixel`                  |
 | `globalByteIndex`                               | when encoding: a byte's position in the image, which the output shares                                         |
 | `carrierByteIndex`, `carrierByte`, `carrierBit` | when decoding: a carrier byte's position, its value, and the bit read from it                                  |
 | `byte`, `word`                                  | the byte or 32-bit word being changed or built                                                                 |
@@ -58,6 +64,47 @@ Here is what that does to pixel 0. The FULL header starts with `0x53`, the `S` o
 out of 255.
 
 ![One RGBA pixel before and after encoding](images/gpu-pixel-bits.svg)
+
+## Slot stride
+
+Filling the slots in order puts a short payload in the image's top rows, and changes
+every slot of each pixel it reaches. The `slotStride` option spreads it out. The
+image's slots form one sequence, pixel after pixel, and a slot's position in it is
+its global slot index:
+
+```
+globalSlotIndex = globalPixelIndex * slotsPerPixel + slot
+globalSlotIndex = streamBitIndex * slotStride
+```
+
+The second line is the rule: stream bit `j` goes into global slot `j * slotStride`.
+With the default `slotStride` of 1 the two lines say the same as the formula above,
+so images encoded before the option existed still decode.
+
+![Where the stream bits go at slot strides 1, 2, 4 and 3](images/slot-stride.svg)
+
+- With a `slotStride` of at least `slotsPerPixel`, no pixel holds more than one bit.
+- A `slotStride` that shares a factor `g` with `slotsPerPixel` only ever reaches every
+  `g`-th slot of each pixel. With the default masks, 3 reaches red only. The codec
+  allows it.
+- The decoder needs the same `slotStride`: the image doesn't record it, and the header
+  is laid out with it too.
+
+The CPU's cursor moves `slotStride` slots on per bit. Finding the pixel of a global
+slot takes a division, so the host splits `slotStride` once, with `splitSlotStride`:
+
+```
+slotStride = slotStrideWholePixels * slotsPerPixel + slotStrideLeftoverSlots
+```
+
+Each bit then moves the cursor `slotStrideWholePixels` pixels and
+`slotStrideLeftoverSlots` slots on. If the slot passes the end of its pixel, it
+carries into the next one. Both the slot and the leftover are below `slotsPerPixel`,
+so one carry is always enough. With the default masks and a `slotStride` of 7, that's
+2 pixels and 1 slot per bit.
+
+The GPU kernels don't handle slot strides yet, so a codec with a `slotStride` other
+than 1 runs on the CPU.
 
 ## The same rule on the CPU and on the GPU
 
@@ -183,9 +230,12 @@ written back. Alpha gets none.
 | padding to whole words | up to 3 bytes                | none                        |
 | capacity               | same                         | same                        |
 
-Capacity is `floor(width * height * slotsPerPixel / 8)` bytes, minus the header. Only
-R, G and B carry data, so an RGBA image holds no more than an RGB image of the same
-size. The readback drops any padding.
+Capacity is `floor(ceil(totalSlots / slotStride) / 8)` bytes, minus the header:
+stream bit `j` needs global slot `j * slotStride` to be inside the image, so
+`ceil(totalSlots / slotStride)` slots carry data. With the default `slotStride` of 1,
+that's `floor(width * height * slotsPerPixel / 8)`. Only R, G and B carry data, so an
+RGBA image holds no more than an RGB image of the same size. The readback drops any
+padding.
 
 ## Decode
 

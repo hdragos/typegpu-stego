@@ -169,7 +169,7 @@ describe('block sizing (the host-side divisions)', () => {
       [[255, 255, 255], 24, 4, 3],
     ];
     for (const [masks, slots, pixelsPerBlock, wordsPerBlock] of cases) {
-      expect(buildPlan(masks).slotChannel.length).toBe(slots);
+      expect(buildPlan(masks, 1).slotChannel.length).toBe(slots);
       expect(decodeBlockSizing(slots)).toEqual({ pixelsPerBlock, wordsPerBlock });
     }
   });
@@ -206,7 +206,7 @@ describe('maxGpuCarrierBytes', () => {
 describe('packing helpers', () => {
   it('flattenPlan interleaves channel and bit-plane per slot', () => {
     // masks [1, 2, 3] -> slots R/bit0, G/bit1, B/bit0, B/bit1
-    expect(Array.from(flattenPlan(buildPlan([1, 2, 3])))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
+    expect(Array.from(flattenPlan(buildPlan([1, 2, 3], 1)))).toEqual([0, 0, 1, 1, 2, 0, 2, 1]);
   });
 });
 
@@ -327,6 +327,33 @@ describe('option validation', () => {
   it('accepts a valid minGpuBytes', () => {
     expect(() => new GpuLsbCodec({ minGpuBytes: 0 }, null)).not.toThrow();
     expect(() => new GpuLsbCodec({ minGpuBytes: 4096 }, null)).not.toThrow();
+  });
+});
+
+describe('slot stride on GpuLsbCodec', () => {
+  it('runs on the CPU while the kernels do not handle slot strides', () => {
+    const image = makeImage(64, 64, 4);
+    expect(new GpuLsbCodec({ minGpuBytes: 0, slotStride: 7 }, fakeDevice).backendFor(image)).toBe(
+      CodecBackend.CPU,
+    );
+    expect(new GpuLsbCodec({ minGpuBytes: 0, slotStride: 1 }, fakeDevice).backendFor(image)).toBe(
+      CodecBackend.GPU,
+    );
+  });
+
+  it('produces the same output as LsbCodec, and round-trips', async () => {
+    const image = makeImage(64, 64, 4);
+    const codec = new GpuLsbCodec({ minGpuBytes: 0, slotStride: 7 }, fakeDevice);
+    const encoded = await codec.encode(image, payload);
+    expect(encoded.data).toEqual(
+      (await new LsbCodec({ slotStride: 7 }).encode(image, payload)).data,
+    );
+    expect(await codec.decode(encoded)).toEqual(payload);
+  });
+
+  it('rejects an invalid slotStride before any GPU setup', () => {
+    expect(() => new GpuLsbCodec({ slotStride: 0 }, fakeDevice)).toThrow(RangeError);
+    expect(() => new GpuLsbCodec({ slotStride: 2.5 }, null)).toThrow(RangeError);
   });
 });
 

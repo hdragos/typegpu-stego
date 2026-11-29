@@ -39,15 +39,56 @@ CPU-only codec with no async setup, use `new LsbCodec()`.
 
 ### Options
 
-Pass these to `createLsbCodec`; `new LsbCodec` takes the first two. Decode with
+Pass these to `createLsbCodec`; `new LsbCodec` takes the first three. Decode with
 the same options you encoded with.
 
 | option         | default        | what it does                                                                                                                     |
 | -------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `channelMasks` | `[1, 1, 1]`    | Which bits of R, G and B carry data. Bit _i_ of a mask selects bit-plane _i_. More bits hold more data, but are easier to see.   |
 | `framing`      | `Framing.FULL` | The header in front of the payload. With `FULL`, `decode` can tell when an image holds nothing and throws `MalformedStegoError`. |
+| `slotStride`   | `1`            | Spreads a small payload over the whole image instead of its top rows. See [Spreading the payload](#spreading-the-payload).       |
 | `gpu`          | `GpuMode.AUTO` | Where to run: `GpuMode.AUTO`, `GpuMode.CPU`, or a `GPUDevice` you provide. See [GPU acceleration](#gpu-acceleration).            |
 | `minGpuBytes`  | 256 KiB        | The smallest image, in bytes, sent to the GPU. Smaller images run faster on the CPU.                                             |
+
+### Spreading the payload
+
+Each bit the masks select is a _slot_: one place a payload bit can go. With the
+default masks, every pixel has three slots, the lowest bit of R, G and B. The codec
+counts the slots pixel by pixel from the top-left, and by default it fills them in
+that order. So a payload smaller than the capacity changes only the image's top
+rows. Zoomed in, or under a statistical test such as the chi-square attack, that
+band stands out.
+
+The `slotStride` option spreads the payload out: bit _j_ goes into slot
+_j_ × `slotStride`, counting the bits of the header in front of the payload first.
+With the default masks, a slot stride of 4 puts bits 0 to 3 in the red of pixel 0,
+the green of pixel 1, the blue of pixel 2 and the red of pixel 4:
+
+![Where the payload bits go at slot strides 1, 2, 4 and 3](docs/images/slot-stride.svg)
+
+```ts
+const codec = await createLsbCodec({ slotStride: 7 });
+const stego = await codec.encode(carrier, secret);
+
+// The image doesn't record the slot stride, so decode with the same value.
+const found = await codec.decode(stego);
+```
+
+Things to know:
+
+- **Capacity shrinks.** Only every `slotStride`-th slot carries data, so the
+  capacity is about the capacity at a slot stride of 1, divided by `slotStride`.
+- **Large payloads can't spread.** A slot stride of 2 roughly halves the capacity,
+  so a payload bigger than that fits only at 1.
+- **A slot stride isn't a secret.** Anyone can find it by trying each value. It
+  spreads the changes; it doesn't hide them.
+- **The slots it uses form a regular pattern.** For example, a slot stride equal to
+  the image's width times its slots per pixel lines them all up in one column.
+- **Avoid values that share a factor with the slots per pixel.** With the default
+  masks (three slots per pixel), a slot stride of 3 or 6 only ever reaches red. That
+  amounts to a narrower mask, and stands out statistically. The codec allows it.
+- **For now, it runs on the CPU.** A codec with a slot stride other than 1 runs on
+  the CPU even when a GPU is available. The output is the same.
 
 ## Design
 

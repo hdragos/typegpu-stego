@@ -13,6 +13,12 @@ const MAX_MASK = (1 << BITS_PER_BYTE) - 1;
  */
 export const DEFAULT_CHANNEL_MASKS: readonly number[] = [1, 1, 1];
 
+/**
+ * Default slot stride: 1, so the stream uses every slot in order, the layout images
+ * had before the option existed. Shared by the CPU codec and the GPU backend.
+ */
+export const DEFAULT_SLOT_STRIDE = 1;
+
 /** Configuration for {@link LsbCodec}. Every field has a sensible default. */
 export interface LsbOptions {
   /**
@@ -38,6 +44,28 @@ export interface LsbOptions {
   readonly channelMasks?: readonly number[];
   /** How the payload is delimited in the embedded stream; see {@link Framing}. Default `Framing.FULL`. */
   readonly framing?: Framing;
+  /**
+   * The distance between the slots the stream uses, so that a payload smaller than
+   * the capacity spreads over the whole image instead of filling its top rows.
+   *
+   * The carrier's slots form one sequence: pixels in row-major order, and within a
+   * pixel, the slots in plan order. A slot's position in it is its global slot
+   * index, `globalPixelIndex * slotsPerPixel + slot`. Stream bit `j` goes into
+   * global slot `j * slotStride`.
+   *
+   * Examples, with the default masks (three slots per pixel: R, G, B):
+   * - `1` (default) — every slot in order: p0 R, p0 G, p0 B, p1 R, …
+   * - `2` — p0 R, p0 B, p1 G, p2 R, …: one or two bits per pixel.
+   * - `4` — p0 R, p1 G, p2 B, p4 R, …: at most one bit per pixel.
+   * - `3` — p0 R, p1 R, p2 R, …: red only, because 3 shares a factor with the three
+   *   slots per pixel. Allowed, but it amounts to a narrower mask.
+   *
+   * Capacity shrinks with it: only `ceil(totalSlots / slotStride)` slots carry data.
+   * Like the masks, it applies to the whole stream, header included, and the image
+   * doesn't record it, so encoding and decoding must use the same value. A whole
+   * number of at least 1.
+   */
+  readonly slotStride?: number;
 }
 
 /**
@@ -49,13 +77,16 @@ export interface LsbOptions {
  * — R/bit0, G/bit1, B/bit0, B/bit1. One slot holds exactly one bit, so the slot
  * count per pixel (`slotsPerPixel`) is also the bits-per-pixel used for capacity.
  *
- * An `EmbedPlan` is the ordered list of those slots for ONE pixel — a template
+ * An `EmbedPlan` holds the ordered list of those slots for ONE pixel — a template
  * stamped onto every pixel in turn. `slotChannel[slot]` / `slotPlane[slot]` give
- * the channel (0=R, 1=G, 2=B) and bit-plane of that slot. Stream bits fill the
+ * the channel (0=R, 1=G, 2=B) and bit-plane of that slot. Laid end to end, the
+ * pixels' slots form one sequence, and a slot's position in it is its global slot
+ * index, `globalPixelIndex * slotsPerPixel + slot`. Stream bit `j` goes into global
+ * slot `j * slotStride`, so with the default `slotStride` of 1 the bits fill the
  * slots pixel by pixel: all of pixel 0's slots, then pixel 1's, and so on.
  *
  * Worked example — masks `[1, 2, 3]` on an RGBA image (4 bytes/pixel), giving
- * four slots per pixel (R/bit0, G/bit1, B/bit0, B/bit1):
+ * four slots per pixel (R/bit0, G/bit1, B/bit0, B/bit1), and `slotStride` 1:
  *
  * streamBitIndex:      0     1     2     3   │  4     5     6     7   │ 8 …
  * globalPixelIndex:    0     0     0     0   │  1     1     1     1   │ 2
@@ -64,13 +95,25 @@ export interface LsbOptions {
  * → carrier byte:      0     1     2     2   │  4     5     6     6   │ 8
  * → bit-plane:         0     1     0     1   │  0     1     0     1   │ 0
  *
+ * The same masks with `slotStride` 3 skip two slots after each bit:
+ *
+ * streamBitIndex:      0     1     2     3     4     5 …
+ * globalSlotIndex:     0     3     6     9    12    15
+ * globalPixelIndex:    0     0     1     2     3     3
+ * slot:                0     3     2     1     0     3
+ * → carrier byte:      0     2     6     9    12    14
+ * → bit-plane:         0     1     0     1     0     1
+ *
  * The embed and extract loops walk this sequence with a cursor: `slot` is the
- * current slot, and `pixelFirstByteIndex` is where the current pixel starts. When
- * a pixel's slots run out, the cursor moves on to the next pixel.
+ * current slot, and `pixelFirstByteIndex` is where the current pixel starts. Each
+ * bit moves the cursor `slotStride` slots on (see {@link splitSlotStride}), into the
+ * next pixels when the current pixel's slots run out.
  */
 export interface EmbedPlan {
   readonly slotChannel: number[];
   readonly slotPlane: number[];
+  /** The distance between the slots the stream uses; see {@link LsbOptions.slotStride}. */
+  readonly slotStride: number;
 }
 
 /**
@@ -82,9 +125,9 @@ export interface EmbedPlan {
  * byte-exact — embedding into alpha would be an obvious steganalysis tell (see
  * the pixel-buffer notes).
  *
- * Encoding and decoding must use matching options (`channelMasks`, `framing`).
- * Framing lives in a shared module, separate from the raw bit loop, so the
- * forthcoming GPU backend can reuse it and only swap out the per-sample work.
+ * Encoding and decoding must use matching options (`channelMasks`, `framing`,
+ * `slotStride`). Framing lives in a shared module, separate from the raw bit loop,
+ * so the GPU backend can reuse it and only swap out the per-sample work.
  */
 export class LsbCodec implements StegoCodec {
   readonly name = 'lsb';
@@ -103,17 +146,17 @@ export class LsbCodec implements StegoCodec {
       );
     }
 
-    this.plan = buildPlan(masks);
+    const slotStride = options.slotStride ?? DEFAULT_SLOT_STRIDE;
+    validateSlotStride(slotStride);
+
+    this.plan = buildPlan(masks, slotStride);
     this.framing = framing;
   }
 
   /** Usable payload capacity of `carrierImage`, in bytes, net of the framing header. */
   capacity(carrierImage: PixelBuffer): number {
     assertValidPixelBuffer(carrierImage);
-    return Math.max(
-      0,
-      storableBytes(carrierImage, this.plan.slotChannel.length) - HEADER_SIZES[this.framing],
-    );
+    return Math.max(0, storableBytes(carrierImage, this.plan) - HEADER_SIZES[this.framing]);
   }
 
   async encode(carrierImage: PixelBuffer, payload: Payload): Promise<PixelBuffer> {
@@ -125,7 +168,7 @@ export class LsbCodec implements StegoCodec {
     // which `capacity()` clamps to 0 and would otherwise let an empty payload
     // slip through (mirrors decode's `storable < headerSize` guard).
     const stream = addFraming(payload, this.framing);
-    if (stream.length > storableBytes(carrierImage, this.plan.slotChannel.length)) {
+    if (stream.length > storableBytes(carrierImage, this.plan)) {
       throw new CapacityExceededError(payload.length, this.capacity(carrierImage));
     }
 
@@ -165,13 +208,30 @@ function validateMasks(masks: readonly number[]): void {
 }
 
 /**
- * Total bytes embeddable in `carrierImage` across all selected bit-planes, before any
- * framing header. `slotsPerPixel` is the number of payload bits carried per
- * pixel (a plan's slot count). A free function so the CPU codec and the GPU
- * backend derive capacity from the exact same formula.
+ * Validate a slot stride: a whole number of at least 1. A slot stride that shares a
+ * factor with `slotsPerPixel` is allowed, though it only ever reaches some of each
+ * pixel's slots; see {@link LsbOptions.slotStride}. Safe integers only, so the
+ * cursor arithmetic stays exact.
  */
-export function storableBytes(carrierImage: PixelBuffer, slotsPerPixel: number): number {
-  return Math.floor((carrierImage.width * carrierImage.height * slotsPerPixel) / BITS_PER_BYTE);
+function validateSlotStride(slotStride: number): void {
+  if (!Number.isSafeInteger(slotStride) || slotStride < 1) {
+    throw new RangeError(`slotStride must be a whole number of at least 1, got ${slotStride}`);
+  }
+}
+
+/**
+ * Total bytes embeddable in `carrierImage` across the slots the stream uses, before
+ * any framing header. A free function so the CPU codec and the GPU backend derive
+ * capacity from the exact same formula.
+ *
+ * Stream bit `j` goes into global slot `j * slotStride`, which has to be below
+ * `totalSlots`, so `ceil(totalSlots / slotStride)` slots carry data. Worked example:
+ * 8x8 pixels with the default masks have 192 slots; a `slotStride` of 5 uses slots 0,
+ * 5, …, 190, which is ceil(192 / 5) = 39 of them, and that's floor(39 / 8) = 4 bytes.
+ */
+export function storableBytes(carrierImage: PixelBuffer, plan: EmbedPlan): number {
+  const totalSlots = carrierImage.width * carrierImage.height * plan.slotChannel.length;
+  return Math.floor(Math.ceil(totalSlots / plan.slotStride) / BITS_PER_BYTE);
 }
 
 /**
@@ -204,7 +264,7 @@ export function readPayloadExtent(
   plan: EmbedPlan,
   framing: Framing,
 ): PayloadExtent {
-  const storable = storableBytes(carrierImage, plan.slotChannel.length);
+  const storable = storableBytes(carrierImage, plan);
 
   if (framing === Framing.RAW) {
     // No length is embedded, so every selected plane is part of the payload.
@@ -228,8 +288,9 @@ export function readPayloadExtent(
 /**
  * Expand the per-channel masks into per-pixel bit slots: for each pixel, red's
  * selected planes first, then green's, then blue's, each in ascending bit order.
+ * The plan also carries the `slotStride` the stream is laid out with.
  */
-export function buildPlan(masks: readonly number[]): EmbedPlan {
+export function buildPlan(masks: readonly number[], slotStride: number): EmbedPlan {
   const slotChannel: number[] = [];
   const slotPlane: number[] = [];
   for (let channel = 0; channel < EMBEDDABLE_CHANNELS; channel++) {
@@ -241,15 +302,49 @@ export function buildPlan(masks: readonly number[]): EmbedPlan {
       }
     }
   }
-  return { slotChannel, slotPlane };
+  return { slotChannel, slotPlane, slotStride };
+}
+
+/** A slot stride, split into whole pixels and the slots left over; see {@link splitSlotStride}. */
+export interface SlotStrideSplit {
+  /** Whole pixels the cursor moves on per stream bit. */
+  readonly slotStrideWholePixels: number;
+  /** Slots it moves on after those whole pixels, always below `slotsPerPixel`. */
+  readonly slotStrideLeftoverSlots: number;
+}
+
+/**
+ * Split `slotStride` into whole pixels and leftover slots:
+ *
+ * ```
+ * slotStride = slotStrideWholePixels * slotsPerPixel + slotStrideLeftoverSlots
+ * ```
+ *
+ * Done once per call, so a cursor can move `slotStride` slots on with two additions
+ * and at most one carry, instead of a division per bit. The carry happens when the
+ * slot passes the end of its pixel; since both the slot and the leftover are below
+ * `slotsPerPixel`, one carry is always enough.
+ *
+ * | slotsPerPixel | slotStride | whole pixels | leftover slots |
+ * | ------------- | ---------- | ------------ | -------------- |
+ * | 3             | 1          | 0            | 1              |
+ * | 3             | 7          | 2            | 1              |
+ * | 4             | 3          | 0            | 3              |
+ * | 1             | 5          | 5            | 0              |
+ */
+export function splitSlotStride(slotStride: number, slotsPerPixel: number): SlotStrideSplit {
+  return {
+    slotStrideWholePixels: Math.floor(slotStride / slotsPerPixel),
+    slotStrideLeftoverSlots: slotStride % slotsPerPixel,
+  };
 }
 
 /**
  * Embed `stream` into the plan's slots, one byte at a time, most significant bit
  * first, writing into `output`, a copy of the carrier. A cursor walks the slot
- * sequence (see {@link EmbedPlan}): `slot` and `pixelFirstByteIndex` advance one
- * step per bit, rolling to the next pixel when the current pixel's slots are full,
- * so the loop needs no multiplication, division or modulo per bit.
+ * sequence (see {@link EmbedPlan}): `slot` and `pixelFirstByteIndex` move
+ * `slotStride` slots on per bit, carrying into the next pixel when the slot passes
+ * the end of the current one, so the loop needs no division or modulo per bit.
  */
 function embedBytes(
   output: Uint8ClampedArray,
@@ -258,6 +353,11 @@ function embedBytes(
   stream: Uint8Array,
 ): void {
   const slotsPerPixel = plan.slotChannel.length;
+  const { slotStrideWholePixels, slotStrideLeftoverSlots } = splitSlotStride(
+    plan.slotStride,
+    slotsPerPixel,
+  );
+  const slotStrideWholePixelBytes = slotStrideWholePixels * carrierChannels;
   let pixelFirstByteIndex = 0;
   let slot = 0;
 
@@ -285,8 +385,12 @@ function embedBytes(
       // Clearing first is required: OR alone can only turn a bit ON (to 1); it
       // could never bring a previously-1 bit back down to 0.
       output[globalByteIndex] = (byte & (~(1 << plane) & 0xff)) | (streamBit << plane);
-      if (++slot === slotsPerPixel) {
-        slot = 0;
+      // Move the cursor `slotStride` slots on: the whole pixels, then the leftover
+      // slots, carrying into the next pixel if the slot passes the end of this one.
+      pixelFirstByteIndex += slotStrideWholePixelBytes;
+      slot += slotStrideLeftoverSlots;
+      if (slot >= slotsPerPixel) {
+        slot -= slotsPerPixel;
         pixelFirstByteIndex += carrierChannels;
       }
     }
@@ -307,12 +411,19 @@ export function extractBytes(
   count: number,
 ): Uint8Array {
   const slotsPerPixel = plan.slotChannel.length;
+  const { slotStrideWholePixels, slotStrideLeftoverSlots } = splitSlotStride(
+    plan.slotStride,
+    slotsPerPixel,
+  );
+  const slotStrideWholePixelBytes = slotStrideWholePixels * carrierChannels;
   const output = new Uint8Array(count);
 
-  // The only division: where the first bit to read sits.
+  // The only division: where the first bit to read sits. Stream bit `startBit`
+  // lives in global slot `startBit * slotStride`.
   const startBit = startByte * BITS_PER_BYTE;
-  let pixelFirstByteIndex = Math.floor(startBit / slotsPerPixel) * carrierChannels;
-  let slot = startBit % slotsPerPixel;
+  const startGlobalSlotIndex = startBit * plan.slotStride;
+  let pixelFirstByteIndex = Math.floor(startGlobalSlotIndex / slotsPerPixel) * carrierChannels;
+  let slot = startGlobalSlotIndex % slotsPerPixel;
 
   for (let outputByteIndex = 0; outputByteIndex < count; outputByteIndex++) {
     let byte = 0;
@@ -325,8 +436,11 @@ export function extractBytes(
       const carrierByte = carrier[carrierByteIndex]!;
       const carrierBit = (carrierByte >> plane) & 1;
       byte |= carrierBit << (BITS_PER_BYTE - 1 - bitFromMsb);
-      if (++slot === slotsPerPixel) {
-        slot = 0;
+      // The same cursor step as embedBytes.
+      pixelFirstByteIndex += slotStrideWholePixelBytes;
+      slot += slotStrideLeftoverSlots;
+      if (slot >= slotsPerPixel) {
+        slot -= slotsPerPixel;
         pixelFirstByteIndex += carrierChannels;
       }
     }

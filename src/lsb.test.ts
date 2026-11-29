@@ -7,7 +7,7 @@ import {
 } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
 import { Framing, HEADER_SIZES } from './framing';
-import { LsbCodec, buildPlan, readPayloadExtent, storableBytes } from './lsb';
+import { LsbCodec, buildPlan, readPayloadExtent, splitSlotStride, storableBytes } from './lsb';
 
 function toBytes(text: string): Uint8Array {
   return Uint8Array.from(text, (ch) => ch.charCodeAt(0));
@@ -350,7 +350,7 @@ describe('readPayloadExtent', () => {
   // The single source of truth for decode's header handling: both the CPU codec
   // and the GPU backend call this, so MalformedStegoError behaviour cannot drift
   // between them. Previously each backend carried its own copy of these guards.
-  const plan = buildPlan([1, 1, 1]);
+  const plan = buildPlan([1, 1, 1], 1);
   const image = (width: number, height: number, channels: ChannelCount = 4) =>
     createPixelBuffer(new Uint8ClampedArray(width * height * channels), width, height, channels);
 
@@ -358,7 +358,7 @@ describe('readPayloadExtent', () => {
     const carrierImage = image(16, 16);
     expect(readPayloadExtent(carrierImage, plan, Framing.RAW)).toEqual({
       startByte: 0,
-      count: storableBytes(carrierImage, plan.slotChannel.length),
+      count: storableBytes(carrierImage, plan),
     });
   });
 
@@ -400,5 +400,339 @@ describe('readPayloadExtent', () => {
     const capacity = codec.capacity(carrierImage);
     const encoded = await codec.encode(carrierImage, new Uint8Array(capacity));
     expect(readPayloadExtent(encoded, plan, Framing.FULL).count).toBe(capacity);
+  });
+
+  it("reads the header at the plan's slot stride", async () => {
+    const carrierImage = image(32, 32);
+    const payload = new Uint8Array([1, 2, 3, 4, 5]);
+    const encoded = await new LsbCodec({ slotStride: 5 }).encode(carrierImage, payload);
+    expect(readPayloadExtent(encoded, buildPlan([1, 1, 1], 5), Framing.FULL)).toEqual({
+      startByte: HEADER_SIZES[Framing.FULL],
+      count: payload.length,
+    });
+  });
+});
+
+/** Masks the slot stride tests cover: 3, 4, 5, 24 and 1 slots per pixel. */
+const MASK_SETS: readonly (readonly number[])[] = [
+  [1, 1, 1],
+  [1, 2, 3],
+  [7, 0, 3],
+  [255, 255, 255],
+  [1, 0, 0],
+];
+
+/** A payload of `length` bytes with varied contents. */
+function patterned(length: number): Uint8Array {
+  return Uint8Array.from({ length }, (_, i) => (i * 101 + 7) & 0xff);
+}
+
+/**
+ * Every global slot index (`globalPixelIndex * slotsPerPixel + slot`) whose bit
+ * differs between `before` and `after`, in ascending order.
+ */
+function changedGlobalSlots(before: PixelBuffer, after: PixelBuffer, masks: readonly number[]) {
+  const plan = buildPlan(masks, 1);
+  const slotsPerPixel = plan.slotChannel.length;
+  const pixelCount = before.width * before.height;
+  const changed: number[] = [];
+  for (let globalPixelIndex = 0; globalPixelIndex < pixelCount; globalPixelIndex++) {
+    for (let slot = 0; slot < slotsPerPixel; slot++) {
+      const byteIndex = globalPixelIndex * before.channels + plan.slotChannel[slot]!;
+      if (((before.data[byteIndex]! ^ after.data[byteIndex]!) >> plan.slotPlane[slot]!) & 1) {
+        changed.push(globalPixelIndex * slotsPerPixel + slot);
+      }
+    }
+  }
+  return changed;
+}
+
+/** The bits that differ between `before` and `after` outside the planes `masks` select, ORed. */
+function changedOutside(before: PixelBuffer, after: PixelBuffer, masks: readonly number[]) {
+  let changed = 0;
+  for (let byteIndex = 0; byteIndex < before.data.length; byteIndex++) {
+    const channel = byteIndex % before.channels;
+    const mask = channel < 3 ? masks[channel]! : 0; // alpha has no planes
+    changed |= (before.data[byteIndex]! ^ after.data[byteIndex]!) & ~mask & 0xff;
+  }
+  return changed;
+}
+
+/**
+ * Embed `streamByte` with RAW framing into a blank 12x1 image, and describe the
+ * result as `byteIndex:value` for every byte that is no longer 0. Each 1 bit of the
+ * stream sets exactly one carrier bit, so this shows where the bits went.
+ */
+async function layout(
+  channels: ChannelCount,
+  channelMasks: readonly number[],
+  slotStride: number,
+  streamByte: number,
+): Promise<string> {
+  const codec = new LsbCodec({ channelMasks, framing: Framing.RAW, slotStride });
+  const stego = await codec.encode(blank(12, 1, channels), new Uint8Array([streamByte]));
+  const nonZero: string[] = [];
+  stego.data.forEach((value, byteIndex) => {
+    if (value !== 0) {
+      nonZero.push(`${byteIndex}:${value}`);
+    }
+  });
+  return nonZero.join(' ');
+}
+
+describe('slot stride', () => {
+  describe('layout', () => {
+    it('pins where each stream bit goes, byte by byte', async () => {
+      // Stream bit j goes into global slot j * slotStride. The layout is part of the
+      // wire format: if this test fails, images encoded before no longer decode.
+      // RGBA, default masks: three slots per pixel, and pixel p starts at byte 4p.
+      // 1: p0 R G B, p1 R G B, p2 R G
+      expect(await layout(4, [1, 1, 1], 1, 0xff)).toBe('0:1 1:1 2:1 4:1 5:1 6:1 8:1 9:1');
+      // 2: p0 R, p0 B, p1 G, p2 R, p2 B, p3 G, p4 R, p4 B
+      expect(await layout(4, [1, 1, 1], 2, 0xff)).toBe('0:1 2:1 5:1 8:1 10:1 13:1 16:1 18:1');
+      // 3: red only, p0 to p7
+      expect(await layout(4, [1, 1, 1], 3, 0xff)).toBe('0:1 4:1 8:1 12:1 16:1 20:1 24:1 28:1');
+      // 4: p0 R, p1 G, p2 B, p4 R, p5 G, p6 B, p8 R, p9 G
+      expect(await layout(4, [1, 1, 1], 4, 0xff)).toBe('0:1 5:1 10:1 16:1 21:1 26:1 32:1 37:1');
+      // 0xb2 = 1011 0010 at 2: most significant bit first, so the 0 bits skip bytes 2, 10,
+      // 13 and 18
+      expect(await layout(4, [1, 1, 1], 2, 0xb2)).toBe('0:1 5:1 8:1 16:1');
+      // RGB with the default masks: the global slot index is the byte index.
+      expect(await layout(3, [1, 1, 1], 5, 0xff)).toBe('0:1 5:1 10:1 15:1 20:1 25:1 30:1 35:1');
+      // RGBA, masks [1, 2, 3] (R0, G1, B0, B1) at 3: R0 and B1 of p0, B0 of p1, G1 of
+      // p2, then the same again from p3. Plane 1 shows as the value 2.
+      expect(await layout(4, [1, 2, 3], 3, 0xff)).toBe('0:1 2:2 6:1 9:2 12:1 14:2 18:1 21:2');
+    });
+
+    it('defaults to 1, so images encoded before the option still decode', async () => {
+      const carrierImage = carrier(16, 16);
+      const message = toBytes('encoded before slot strides');
+      const withDefault = await new LsbCodec().encode(carrierImage, message);
+      const withOne = await new LsbCodec({ slotStride: 1 }).encode(carrierImage, message);
+      expect(withOne.data).toEqual(withDefault.data);
+      expect(await new LsbCodec({ slotStride: 1 }).decode(withDefault)).toEqual(message);
+    });
+
+    it('changes only the slots on the lattice: global slot j * slotStride for stream bit j', async () => {
+      for (const channels of [3, 4] as const) {
+        for (const channelMasks of MASK_SETS.slice(0, 3)) {
+          for (const slotStride of [2, 3, 5, 7]) {
+            const carrierImage = carrier(16, 16, channels);
+            const codec = new LsbCodec({ channelMasks, slotStride });
+            const payload = patterned(codec.capacity(carrierImage));
+            const stego = await codec.encode(carrierImage, payload);
+            const streamBits = (HEADER_SIZES[Framing.FULL] + payload.length) * 8;
+
+            const changed = changedGlobalSlots(carrierImage, stego, channelMasks);
+            expect(changed.length).toBeGreaterThan(0);
+            for (const globalSlotIndex of changed) {
+              expect(globalSlotIndex % slotStride).toBe(0);
+              expect(globalSlotIndex / slotStride).toBeLessThan(streamBits);
+            }
+            expect(changedOutside(carrierImage, stego, channelMasks)).toBe(0);
+          }
+        }
+      }
+    });
+
+    it('changes no pixel in more than one slot when slotStride >= slotsPerPixel', async () => {
+      for (const channelMasks of MASK_SETS) {
+        const slotsPerPixel = buildPlan(channelMasks, 1).slotChannel.length;
+        // slotsPerPixel itself, and the two values above it
+        for (const slotStride of [slotsPerPixel, slotsPerPixel + 1, slotsPerPixel + 2]) {
+          const carrierImage = carrier(32, 32);
+          const codec = new LsbCodec({ channelMasks, slotStride });
+          const stego = await codec.encode(carrierImage, patterned(codec.capacity(carrierImage)));
+          const changedPixels = changedGlobalSlots(carrierImage, stego, channelMasks).map(
+            (globalSlotIndex) => Math.floor(globalSlotIndex / slotsPerPixel),
+          );
+          expect(changedPixels.length).toBeGreaterThan(0);
+          expect(new Set(changedPixels).size).toBe(changedPixels.length);
+        }
+      }
+    });
+
+    it('allows a slot stride that shares a factor with slotsPerPixel, reaching only some slots', async () => {
+      // An open question in #38, settled for now as allowed and documented. With the
+      // default masks, a slot stride of 3 or 6 reaches red only. With masks [1, 2, 3],
+      // a slot stride of 2 reaches R plane 0 and B plane 0 only.
+      const cases: ReadonlyArray<readonly [readonly number[], number, readonly number[]]> = [
+        // masks, slotStride, the planes of R, G and B it can reach
+        [[1, 1, 1], 3, [1, 0, 0]],
+        [[1, 1, 1], 6, [1, 0, 0]],
+        [[1, 2, 3], 2, [1, 0, 1]],
+      ];
+      for (const [channelMasks, slotStride, reachable] of cases) {
+        const carrierImage = carrier(16, 16);
+        const codec = new LsbCodec({ channelMasks, slotStride });
+        const payload = patterned(codec.capacity(carrierImage));
+        const stego = await codec.encode(carrierImage, payload);
+        expect(changedOutside(carrierImage, stego, reachable)).toBe(0);
+        expect(await codec.decode(stego)).toEqual(payload);
+      }
+    });
+  });
+
+  describe('round trips', () => {
+    it('round-trips RGB and RGBA carriers with several masks and slot strides, at full capacity', async () => {
+      for (const channels of [3, 4] as const) {
+        for (const channelMasks of MASK_SETS) {
+          for (const slotStride of [1, 2, 3, 4, 5, 7, 24, 25]) {
+            const carrierImage = carrier(48, 48, channels);
+            const codec = new LsbCodec({ channelMasks, slotStride });
+            const capacity = codec.capacity(carrierImage);
+            expect(capacity).toBeGreaterThan(0);
+            const payload = patterned(capacity);
+            expect(await codec.decode(await codec.encode(carrierImage, payload))).toEqual(payload);
+          }
+        }
+      }
+    });
+
+    it('round-trips with every framing', async () => {
+      for (const framing of Object.values(Framing)) {
+        const codec = new LsbCodec({ framing, slotStride: 7 });
+        const carrierImage = carrier(32, 32);
+        const message = toBytes('every framing');
+        const decoded = await codec.decode(await codec.encode(carrierImage, message));
+        expect(decoded.slice(0, message.length)).toEqual(message);
+        const expectedLength =
+          framing === Framing.RAW ? codec.capacity(carrierImage) : message.length;
+        expect(decoded.length).toBe(expectedLength);
+      }
+    });
+
+    it('does not find the payload when decoding with the wrong slotStride', async () => {
+      const message = toBytes('secret');
+      const stego = await new LsbCodec({ slotStride: 7 }).encode(carrier(32, 32), message);
+      for (const wrongSlotStride of [1, 2, 5, 8, 14]) {
+        const wrong = new LsbCodec({ slotStride: wrongSlotStride });
+        await expect(wrong.decode(stego)).rejects.toBeInstanceOf(MalformedStegoError);
+      }
+      expect(await new LsbCodec({ slotStride: 7 }).decode(stego)).toEqual(message);
+
+      const withDefault = await new LsbCodec().encode(carrier(32, 32), message);
+      const wrong = new LsbCodec({ slotStride: 2 });
+      await expect(wrong.decode(withDefault)).rejects.toBeInstanceOf(MalformedStegoError);
+    });
+  });
+
+  describe('capacity', () => {
+    it('is floor(ceil(totalSlots / slotStride) / 8) bytes, minus the header', () => {
+      // 8x8 pixels with the default masks have 192 slots.
+      const carrierImage = carrier(8, 8);
+      const cases: ReadonlyArray<readonly [number, number]> = [
+        // slotStride, storable bytes
+        [1, 24], // 192 slots
+        [2, 12], // 96
+        [3, 8], // 64
+        [5, 4], // ceil(38.4) = 39
+        [7, 3], // ceil(27.4) = 28
+        [24, 1], // 8
+        [27, 1], // ceil(7.1) = 8: the last of 8 bits lands in slot 189
+        [28, 0], // ceil(6.9) = 7: it would land in slot 196, past the end
+        [192, 0], // 1
+        [193, 0], // 1: only slot 0
+        [Number.MAX_SAFE_INTEGER, 0], // 1
+      ];
+      for (const [slotStride, storable] of cases) {
+        const raw = new LsbCodec({ framing: Framing.RAW, slotStride });
+        const full = new LsbCodec({ framing: Framing.FULL, slotStride });
+        const fullCapacity = Math.max(0, storable - HEADER_SIZES[Framing.FULL]);
+        expect(raw.capacity(carrierImage), `slotStride ${slotStride}`).toBe(storable);
+        expect(full.capacity(carrierImage)).toBe(fullCapacity);
+        expect(storableBytes(carrierImage, buildPlan([1, 1, 1], slotStride))).toBe(storable);
+      }
+    });
+
+    it('accepts a payload below and exactly at capacity, and rejects one byte over', async () => {
+      for (const slotStride of [2, 7]) {
+        const codec = new LsbCodec({ slotStride });
+        const carrierImage = carrier(16, 16);
+        const capacity = codec.capacity(carrierImage);
+        for (const length of [capacity - 1, capacity]) {
+          const payload = patterned(length);
+          expect(await codec.decode(await codec.encode(carrierImage, payload))).toEqual(payload);
+        }
+        const over = patterned(capacity + 1);
+        await expect(codec.encode(carrierImage, over)).rejects.toBeInstanceOf(
+          CapacityExceededError,
+        );
+      }
+    });
+
+    it('fits a stream whose last bit lands in the last slot, and not one a slot past it', async () => {
+      const oneByte = new Uint8Array([0xa5]);
+      const raw = (channelMasks: readonly number[], slotStride: number) =>
+        new LsbCodec({ channelMasks, framing: Framing.RAW, slotStride });
+      // 12x1 RGB, default masks: 36 slots. The 8 bits land in slots 0, 5, …, 35, the last.
+      const lastSlot = raw([1, 1, 1], 5);
+      expect(await lastSlot.decode(await lastSlot.encode(blank(12, 1, 3), oneByte))).toEqual(
+        oneByte,
+      );
+      // 7x1 RGB, masks [3, 3, 1]: 35 slots, so the last bit would land in slot 35.
+      await expect(raw([3, 3, 1], 5).encode(blank(7, 1, 3), oneByte)).rejects.toBeInstanceOf(
+        CapacityExceededError,
+      );
+      // The same image at slotStride 4: the last bit lands in slot 28, well inside.
+      const inside = raw([3, 3, 1], 4);
+      expect(await inside.decode(await inside.encode(blank(7, 1, 3), oneByte))).toEqual(oneByte);
+    });
+
+    it('holds only an empty RAW stream once slotStride reaches the total slot count', async () => {
+      const carrierImage = carrier(8, 8); // 192 slots
+      for (const slotStride of [192, Number.MAX_SAFE_INTEGER]) {
+        const raw = new LsbCodec({ framing: Framing.RAW, slotStride });
+        const stego = await raw.encode(carrierImage, new Uint8Array(0));
+        expect(stego.data).toEqual(carrierImage.data);
+        expect(await raw.decode(stego)).toEqual(new Uint8Array(0));
+
+        const full = new LsbCodec({ slotStride });
+        const empty = new Uint8Array(0);
+        await expect(full.encode(carrierImage, empty)).rejects.toBeInstanceOf(
+          CapacityExceededError,
+        );
+        await expect(full.decode(carrierImage)).rejects.toBeInstanceOf(MalformedStegoError);
+      }
+    });
+  });
+
+  describe('validation', () => {
+    it('rejects a slot stride that is not a whole number of at least 1', () => {
+      const notWholeOrTooSmall = [0, -1, -7, 1.5, NaN, Infinity, -Infinity, 2 ** 53];
+      const notNumbers: readonly unknown[] = ['2', '1; DROP TABLE x', '__proto__', {}, [3], true];
+      for (const slotStride of [...notWholeOrTooSmall, ...notNumbers]) {
+        const construct = () => new LsbCodec({ slotStride: slotStride as number });
+        expect(construct, String(slotStride)).toThrow(RangeError);
+      }
+    });
+
+    it('accepts any whole number of at least 1', () => {
+      for (const slotStride of [1, 2, 3, 1000, Number.MAX_SAFE_INTEGER]) {
+        expect(() => new LsbCodec({ slotStride })).not.toThrow();
+      }
+    });
+  });
+});
+
+describe('splitSlotStride', () => {
+  it('splits a slot stride into whole pixels and leftover slots', () => {
+    const cases: ReadonlyArray<readonly [number, number, number, number]> = [
+      // slotStride, slotsPerPixel, whole pixels, leftover slots
+      [1, 3, 0, 1],
+      [2, 3, 0, 2],
+      [3, 3, 1, 0],
+      [7, 3, 2, 1],
+      [3, 4, 0, 3],
+      [5, 1, 5, 0],
+      [25, 24, 1, 1],
+    ];
+    for (const [slotStride, slotsPerPixel, wholePixels, leftoverSlots] of cases) {
+      expect(splitSlotStride(slotStride, slotsPerPixel)).toEqual({
+        slotStrideWholePixels: wholePixels,
+        slotStrideLeftoverSlots: leftoverSlots,
+      });
+      expect(wholePixels * slotsPerPixel + leftoverSlots).toBe(slotStride);
+    }
   });
 });
