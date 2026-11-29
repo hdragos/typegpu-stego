@@ -27,7 +27,8 @@ image or buffer.
 | `bitFromMsb`                                    | a bit's position within its byte, counted from the most significant bit                                        |
 | `globalPixelIndex`                              | a pixel's position in the image                                                                                |
 | `pixelFirstByteIndex`                           | where the current pixel starts: `globalPixelIndex * carrierChannels`, which the CPU keeps as a running total   |
-| `filledPixelCount`                              | when encoding: how many pixels the stream reaches                                                              |
+| `bitsPerBlock`, `pixelsPerBlock`                | on the GPU: the stream bits in a block, and the whole pixels they span                                         |
+| `wordsPerBlock`                                 | on the GPU: the words a block owns, carrier words when encoding and payload words when decoding                |
 | `slot`, `channel`, `plane`                      | a slot of the pixel, and the channel and bit-plane it points to                                                |
 | `slotsPerPixel`                                 | how many slots each pixel has: the bit-planes the channel masks select                                         |
 | `globalSlotIndex`                               | a slot's position in the image: `globalPixelIndex * slotsPerPixel + slot`                                      |
@@ -105,7 +106,7 @@ payload with the 7-byte FULL header needs 4,056 bits, so the answer is
 floor(29,999 / 4,055) = 7, and the last bit lands in row 94. A 1,000-byte payload
 gives 3, which shares a factor with 3, so it reaches red only.
 
-The CPU's cursor moves `slotStride` slots on per bit. Finding the pixel of a global
+The cursor, on the CPU and on the GPU, moves `slotStride` slots on per bit. Finding the pixel of a global
 slot takes a division, so the host splits `slotStride` once, with `splitSlotStride`:
 
 ```
@@ -120,22 +121,26 @@ so one carry is always enough. With the default masks and a `slotStride` of 7, t
 
 ## The same rule on the CPU and on the GPU
 
-![The CPU walks the stream with one cursor; each GPU worker computes the bits of its own pixel](images/cpu-vs-gpu-mapping.svg)
+![The CPU walks the whole stream with one cursor; each GPU worker walks its own block of it](images/cpu-vs-gpu-mapping.svg)
 
 The CPU (`embedBytes` in `src/lsb.ts`) walks the stream in order with a cursor:
-`slot`, and `pixelFirstByteIndex`, where the current pixel starts. Each bit moves the cursor one slot forward, and when a pixel's
-slots run out, the cursor moves to the next pixel. Every position depends on the one
-before, so the loop handles one bit at a time.
+`slot`, and `pixelFirstByteIndex`, where the current pixel starts. Each bit moves the
+cursor `slotStride` slots on. Every position depends on the one before, so the loop
+handles one bit at a time.
 
-GPU workers can't share a cursor. Each worker starts from its own pixels and, for each
-slot, computes which stream bit belongs there with the formula above: one
-multiplication and one addition, independent of every other worker.
+GPU workers can't share one cursor. The stream is cut into blocks of `bitsPerBlock`
+bits, and each worker takes a block. A block's first bit is
+`blockIndex * bitsPerBlock`, and because a block spans whole pixels, that bit lands in
+slot 0 of pixel `blockIndex * pixelsPerBlock`. Both are multiplications, so each
+worker finds its start from its block index alone, then walks its own bits with its
+own cursor, independently of every other worker.
 
-The reverse, from a bit index to its pixel, takes a division:
-`globalPixelIndex = floor(streamBitIndex / slotsPerPixel)`. The kernels never do it.
+The reverse, from a global slot to its pixel, takes a division:
+`globalPixelIndex = floor(globalSlotIndex / slotsPerPixel)`. The kernels never do it.
 TypeGPU compiles integer division as `f32` division, which is exact only up to 2^24,
 so on large images it would pick the wrong pixel without any error. Every division
-the GPU path needs is done in JavaScript before the kernel runs.
+the GPU path needs is done in JavaScript before the kernel runs: the block sizes, the
+split of `slotStride`, and where decoding starts.
 
 ## RGB: pixels and words don't line up
 
@@ -154,93 +159,125 @@ skip alpha without a special case.
 ## Blocks
 
 On the GPU, each worker owns a block: the part of the output that only it writes. A
-block must be a whole number of:
+block is a run of stream bits, and must span a whole number of:
 
-| unit   | so that                                                                  |
-| ------ | ------------------------------------------------------------------------ |
-| words  | no two workers write the same word, so no locks are needed               |
-| pixels | a block's first pixel is `blockIndex * pixelsPerBlock`, a multiplication |
+| unit   | so that                                                                           |
+| ------ | --------------------------------------------------------------------------------- |
+| pixels | a block's first bit lands in slot 0 of pixel `blockIndex * pixelsPerBlock`        |
+| words  | no two workers write the same word: carrier words to embed, payload words to read |
 
-The smallest block that is both is a least common multiple, computed in JavaScript:
+`bitsPerBlock` stream bits span `bitsPerBlock * slotStride` slots. That's a whole
+number of pixels when `bitsPerBlock` is a multiple of
+`slotsPerPixel / gcd(slotsPerPixel, slotStride)`. With the default masks and a
+`slotStride` of 1, 2 or 7, that's 3 bits, spanning 1, 2 or 7 pixels. With a
+`slotStride` of 3, it's 1 bit, spanning 1 pixel. The block sizes are the smallest
+multiples that also cover whole words, computed in JavaScript:
 
-- Embed (`blockSizing`) measures in bytes: `lcm(carrierChannels, 4)`. RGBA gives 1
-  word and 1 pixel; RGB gives 3 words and 4 pixels.
+- Embed (`blockSizing`) owns carrier words, so it measures in bytes: the block's
+  pixels must cover a multiple of 4 bytes. With a `slotStride` of 1, RGBA gives 3
+  bits, 1 pixel and 1 word, and RGB gives 12 bits, 4 pixels and 3 words. With a
+  `slotStride` of 7, RGB gives 12 bits, 28 pixels and 21 words.
 - Extract (`decodeBlockSizing`) writes payload words, so it measures in bits:
-  `lcm(slotsPerPixel, 32)`. That depends on the masks:
+  `lcm(32, slotsPerPixel / gcd(slotsPerPixel, slotStride))`. That depends on the masks
+  and the slot stride:
 
-| masks                 | `slotsPerPixel` | `pixelsPerBlock` | `wordsPerBlock` |
-| --------------------- | --------------- | ---------------- | --------------- |
-| `[1, 0, 0]`           | 1               | 32               | 1               |
-| `[1, 1, 1]` (default) | 3               | 32               | 3               |
-| `[1, 2, 3]`           | 4               | 8                | 1               |
-| `[255, 0, 0]`         | 8               | 4                | 1               |
-| `[255, 255, 255]`     | 24              | 4                | 3               |
+| masks                 | `slotsPerPixel` | `slotStride` | `pixelsPerBlock` | `wordsPerBlock` |
+| --------------------- | --------------- | ------------ | ---------------- | --------------- |
+| `[1, 0, 0]`           | 1               | 1            | 32               | 1               |
+| `[1, 1, 1]` (default) | 3               | 1            | 32               | 3               |
+| `[1, 1, 1]` (default) | 3               | 7            | 224              | 3               |
+| `[1, 2, 3]`           | 4               | 1            | 8                | 1               |
+| `[1, 2, 3]`           | 4               | 6            | 48               | 1               |
+| `[255, 0, 0]`         | 8               | 1            | 4                | 1               |
+| `[255, 255, 255]`     | 24              | 1            | 4                | 3               |
 
 Breaking the words rule causes a race: results change from run to run. Breaking the
 pixels rule causes a precision bug: results are wrong only on large images, but every
 time, which makes it the harder one to catch.
 
+With a large `slotStride`, a block can span more pixels than the image has. The host
+caps two values so that every uniform fits a `u32`, without changing what the kernels
+compute. `cappedSlotStride` caps `slotStride` at `totalSlots`: any larger value
+reaches only slot 0 anyway. `pixelsPerBlockUniform` caps `pixelsPerBlock` at the pixel
+count: with two blocks or more, block 1 starts inside the image, so it's below that
+already, and a single block only ever multiplies it by 0.
+
 ## The embed arithmetic
 
-The output buffer starts as an upload of the image, so the kernel only has to visit
-the pixels the stream reaches: the first `filledPixelCount`. The host works out the
-counts, the only divisions involved:
+The output buffer starts as an upload of the image, so the kernel only visits the
+blocks the stream reaches. The host works out the block count and the cursor's step,
+the only divisions involved:
 
 ```
-filledPixelCount = ceil(totalBits / slotsPerPixel)
-blockCount       = ceil(filledPixelCount / pixelsPerBlock)
+blockCount              = ceil(totalBits / bitsPerBlock)
+slotStrideWholePixels   = floor(slotStride / slotsPerPixel)
+slotStrideLeftoverSlots = slotStride mod slotsPerPixel
 ```
 
 Everything in the kernel is multiplication, addition, and shifts or masks by powers
 of two, all exact on `u32`:
 
 ```
-blockFirstPixelIndex = blockIndex * pixelsPerBlock
+blockFirstBitIndex = blockIndex * bitsPerBlock
+globalPixelIndex   = blockIndex * pixelsPerBlock     (the cursor starts at slot 0)
+slot               = 0
+globalWordIndex    = (globalPixelIndex * carrierChannels) >> 2
+word               = output[globalWordIndex]
 
-for each localPixelIndex in the block:
-  globalPixelIndex = blockFirstPixelIndex + localPixelIndex
-  skip if globalPixelIndex >= filledPixelCount        (past the end of the stream)
-  pixelFirstByteIndex = globalPixelIndex * carrierChannels
+for each localBitIndex in the block:
+  streamBitIndex = blockFirstBitIndex + localBitIndex
+  skip if streamBitIndex >= totalBits                (past the end of the stream)
+  globalByteIndex = globalPixelIndex * carrierChannels + the slot's channel
+  if globalByteIndex >> 2 isn't globalWordIndex:      (the cursor left the word)
+    output[globalWordIndex] = word
+    globalWordIndex         = globalByteIndex >> 2
+    word                    = output[globalWordIndex]
 
-  for each channel R, G, B:
-    globalByteIndex = pixelFirstByteIndex + channel
-    globalWordIndex = globalByteIndex >> 2
-    byte = byteOfWord(output[globalWordIndex], globalByteIndex & 3)
+  streamByteIndex = streamBitIndex >> 3
+  streamByte      = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3)
+  streamBit       = bitOfByte(streamByte, streamBitIndex & 7)
+  byte            = setBitPlane(byteOfWord(word, globalByteIndex & 3), the slot's plane, streamBit)
+  word            = withByte(word, globalByteIndex & 3, byte)
 
-    for each slot on this channel:
-      streamBitIndex  = globalPixelIndex * slotsPerPixel + slot
-      skip if streamBitIndex >= totalBits             (the last pixel's unused slots)
-      streamByteIndex = streamBitIndex >> 3
-      streamByte      = byteOfWord(stream[streamByteIndex >> 2], streamByteIndex & 3)
-      streamBit       = bitOfByte(streamByte, streamBitIndex & 7)
-      byte            = setBitPlane(byte, plane, streamBit)
+  globalPixelIndex += slotStrideWholePixels           (move the cursor)
+  slot             += slotStrideLeftoverSlots
+  if slot >= slotsPerPixel:
+    slot             -= slotsPerPixel
+    globalPixelIndex += 1
 
-    output[globalWordIndex] = withByte(output[globalWordIndex], globalByteIndex & 3, byte)
+output[globalWordIndex] = word
 ```
 
 `byteOfWord` picks a byte out of a word, and `bitOfByte` picks one bit out of a byte,
 counting from the most significant. `setBitPlane` and `withByte` write a bit into a
 byte and a byte into a word, leaving the rest alone.
 
+The word being edited stays in a local variable until the cursor moves to another
+word. The cursor only moves forward, so a block reads and writes each of its words
+once, however many of the word's bits it changes.
+
 ## Worked example: RGBA, masks `[1, 2, 3]`
 
 ![Block 2 with masks [1, 2, 3]: stream bits 8 to 11 go into R2 plane 0, G2 plane 1, and B2 planes 0 and 1](images/worked-example-masks-123.svg)
 
-Masks `[1, 2, 3]` give four slots per pixel. With RGBA, block 2 is pixel 2, so its
-slots take stream bits 2 × 4 + 0 to 2 × 4 + 3, which is bits 8 to 11, worked out from
-the block index alone. Blue gets two bits, both set in the same byte before it's
-written back. Alpha gets none.
+Masks `[1, 2, 3]` give four slots per pixel. With RGBA and a `slotStride` of 1, 4 bits
+span 1 pixel, which is 1 word, so a block is 4 bits. Block 2 holds stream bits
+2 × 4 = 8 to 11, and its cursor starts at slot 0 of pixel 2, both worked out from the
+block index alone. Blue gets two bits, both set in the same word before it's written
+back. Alpha gets none.
 
 ## RGB and RGBA compared
 
-|                        | RGB                          | RGBA                        |
-| ---------------------- | ---------------------------- | --------------------------- |
-| bytes                  | `width * height * 3`         | `width * height * 4`        |
-| block                  | 3 words, 4 pixels            | 1 word, 1 pixel             |
-| blocks                 | about `filledPixelCount / 4` | `filledPixelCount`          |
-| alpha                  | none                         | left as uploaded, unchanged |
-| padding to whole words | up to 3 bytes                | none                        |
-| capacity               | same                         | same                        |
+With the default masks and a `slotStride` of 1:
+
+|                        | RGB                        | RGBA                        |
+| ---------------------- | -------------------------- | --------------------------- |
+| bytes                  | `width * height * 3`       | `width * height * 4`        |
+| block                  | 12 bits: 4 pixels, 3 words | 3 bits: 1 pixel, 1 word     |
+| blocks                 | about `totalBits / 12`     | about `totalBits / 3`       |
+| alpha                  | none                       | left as uploaded, unchanged |
+| padding to whole words | up to 3 bytes              | none                        |
+| capacity               | same                       | same                        |
 
 Capacity is `floor(ceil(totalSlots / slotStride) / 8)` bytes, minus the header:
 stream bit `j` needs global slot `j * slotStride` to be inside the image, so
@@ -252,14 +289,19 @@ padding.
 ## Decode
 
 Decode reads the same slots in the same order. The CPU reads the header first, then
-works out where the payload starts. This is the only division decode needs:
+works out where the payload starts: stream bit `startByte * 8`, which lives in global
+slot `startByte * 8 * slotStride`. This is the only division decode needs:
 
 ```
-startPixel = floor(startByte * 8 / slotsPerPixel)
-startSlot  = (startByte * 8) mod slotsPerPixel
+startGlobalSlotIndex = startByte * 8 * slotStride
+startPixel           = floor(startGlobalSlotIndex / slotsPerPixel)
+startSlot            = startGlobalSlotIndex mod slotsPerPixel
 ```
 
-Each extract block starts at `startPixel + blockIndex * pixelsPerBlock`, at
-`startSlot`, and walks forward one slot at a time. Its cursor never leaves the block,
-so blocks stay independent. [The kernel walkthrough](gpu-kernels-explained.md#where-the-cursor-starts)
-shows which carrier bits make up the first payload byte.
+Each extract block spans whole pixels, so it starts at
+`startPixel + blockIndex * pixelsPerBlock`, at `startSlot`, and walks forward
+`slotStride` slots per bit. Its cursor never leaves the block, so blocks stay
+independent. The last block can read past the payload, and with a large
+`slotStride`, past the image; those bits are thrown away.
+[The kernel walkthrough](gpu-kernels-explained.md#where-the-cursor-starts) shows which
+carrier bits make up the first payload byte.

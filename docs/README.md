@@ -37,7 +37,7 @@ column.
 | buffer           | A block of GPU memory.                                                                   | `createBuffer`                            |
 | root             | TypeGPU's handle on a GPU device. Buffers and pipelines are created from it.             | `tgpu.initFromDevice`                     |
 | word             | 32 bits (4 bytes). Our kernels read and write buffers a word at a time.                  | `u32`, `BYTES_PER_WORD`                   |
-| block            | The share of work one worker owns: pixels to embed into, or payload words to extract.    | `blockSizing`, `decodeBlockSizing`        |
+| block            | The share of work one worker owns: stream bits to embed, or payload words to extract.    | `blockSizing`, `decodeBlockSizing`        |
 | upload, readback | Copying data to the GPU, and copying results back.                                       | `readBytes` for readback                  |
 | staging buffer   | A buffer JavaScript is allowed to read. Results are copied into it for readback.         | `readBytes`                               |
 | error scope      | Collects the errors from a group of GPU commands, which the device reports later.        | `withErrorScope`                          |

@@ -32,9 +32,11 @@ Here is one encode. Every one-way arrow is a copy.
    bits of which channels carry data) and a few sizes travel the same way, as three
    small buffers.
 3. **Run the kernel.** The kernel reads the payload and edits the output buffer in
-   place. It visits only the pixels the stream reaches, so every other byte keeps
-   the value it was uploaded with. Each word belongs to one worker, so no worker
-   sees another's changes half done.
+   place. It visits only the words the stream's bits land in, so every other byte
+   keeps the value it was uploaded with. With a slot stride, those words spread over
+   the whole image, but the kernel's work still scales with the payload, not the
+   image. Each word belongs to one worker, so no worker sees another's changes half
+   done.
 4. **Copy on the GPU.** WebGPU doesn't let a buffer be both writable by a kernel
    and readable by JavaScript. So `readBytes` copies the output into a
    **staging buffer** that JavaScript is allowed to read.

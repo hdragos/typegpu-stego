@@ -405,21 +405,21 @@ mapping.append(arrow(57, 42, 620, 42))
 mapping += slot_cells("cpu", 54)
 for group, gx in enumerate(GROUP_X):
     mapping.append(text(gx + 81, 106, f"pixel {group}: R, G, B"))
-mapping.append(text(57, 146, "GPU: each worker computes its own bits, all at once", "title", anchor="start"))
+mapping.append(text(57, 146, "GPU: each worker walks its own block, all at once", "title", anchor="start"))
 for group, gx in enumerate(GROUP_X):
     mapping.append(box("neutral", gx + 21, 160, 120, 28, f"worker {group}", radius=6))
     mapping.append(arrow(gx + 81, 190, gx + 81, 210))
 mapping += slot_cells("gpu", 214)
 for group, gx in enumerate(GROUP_X):
-    mapping.append(text(gx + 81, 266, f"{group} × 3 + slot", "label mono"))
-mapping.append(text(57, 300, "Cells show streamBitIndex = pixel × 3 + slot. The GPU only multiplies.", anchor="start"))
+    mapping.append(text(gx + 81, 266, f"starts at bit {group} × 3", "label mono"))
+mapping.append(text(57, 300, "Default masks, slotStride 1: a block is 3 bits, one pixel. Its start is a multiplication.", anchor="start"))
 DIAGRAMS["cpu-vs-gpu-mapping.svg"] = document(
     680,
     320,
     "The same mapping on the CPU and on the GPU",
     "Top: the CPU puts stream bits 0 to 8 into the slots of pixels 0 to 2 in order, with one "
-    "cursor. Bottom: on the GPU, workers 0, 1 and 2 each compute the bits for their own pixel "
-    "as pixel times 3 plus slot, independently.",
+    "cursor. Bottom: on the GPU, workers 0, 1 and 2 each own a block of 3 bits, one pixel, "
+    "find its first bit as block times 3, and walk it independently.",
     mapping,
 )
 
@@ -484,12 +484,12 @@ for row, notes in enumerate(
 ):
     for column, note in enumerate(notes):
         example.append(text(43 + 300 * column, 240 + 20 * row, note, anchor="start"))
-example.append(text(43, 284, "Block 2 is pixel 2, so streamBitIndex = 2 × 4 + slot.", anchor="start"))
+example.append(text(43, 284, "Block 2 holds stream bits 2 × 4 = 8 to 11, from slot 0 of pixel 2.", anchor="start"))
 DIAGRAMS["worked-example-masks-123.svg"] = document(
     680,
     304,
     "Worked example: RGBA, masks [1, 2, 3], block 2",
-    "Masks [1, 2, 3] give four slots per pixel. Block 2 is pixel 2: stream bit 8 goes into "
+    "Masks [1, 2, 3] give four slots per pixel. Block 2 holds stream bits 8 to 11, in pixel 2: bit 8 goes into "
     "plane 0 of R2, bit 9 into plane 1 of G2, and bits 10 and 11 into planes 0 and 1 of B2. "
     "Alpha has no slot.",
     example,
