@@ -58,7 +58,8 @@ export interface LsbOptions {
    * - `2` — p0 R, p0 B, p1 G, p2 R, …: one or two bits per pixel.
    * - `4` — p0 R, p1 G, p2 B, p4 R, …: at most one bit per pixel.
    * - `3` — p0 R, p1 R, p2 R, …: red only, because 3 shares a factor with the three
-   *   slots per pixel. Allowed, but it amounts to a narrower mask.
+   *   slots per pixel. Allowed, but it amounts to a narrower mask;
+   *   {@link slotStrideToFill} never picks such a value.
    *
    * Capacity shrinks with it: only `ceil(totalSlots / slotStride)` slots carry data.
    * Like the masks, it applies to the whole stream, header included, and the image
@@ -452,4 +453,80 @@ export function extractBytes(
   }
 
   return output;
+}
+
+/** Greatest common divisor, via the Euclidean algorithm. */
+export function gcd(first: number, second: number): number {
+  while (second !== 0) {
+    [first, second] = [second, first % second];
+  }
+  return first;
+}
+
+/** Options for {@link slotStrideToFill}: the ones that decide how many slots there are. */
+export type SlotStrideToFillOptions = Pick<LsbOptions, 'channelMasks' | 'framing'>;
+
+/**
+ * The slot stride that spreads a payload of `payloadLength` bytes over the whole of
+ * `carrierImage`: the largest one at which the payload still fits, and that shares
+ * no factor with `slotsPerPixel`. Encode and decode with it, like the masks: the
+ * decoder can't work it out for itself, because it doesn't know the payload's
+ * length before it reads the header, and the header uses the slot stride too.
+ *
+ * The stream's last bit lands in global slot `(totalBits - 1) * slotStride`, which
+ * must be inside the image:
+ *
+ * ```
+ * totalBits  = (headerBytes + payloadLength) * 8
+ * largestFit = floor((totalSlots - 1) / (totalBits - 1))
+ * slotStride = the largest value <= largestFit with gcd(slotStride, slotsPerPixel) = 1
+ * ```
+ *
+ * A slot stride that shares a factor `g` with `slotsPerPixel` only ever reaches every
+ * `g`-th slot of each pixel (with the default masks, 3 uses red only), which is a
+ * statistical giveaway, so the search skips it. Since `gcd(1, n) = 1`, it always ends.
+ *
+ * Worked example: 100x100 pixels with the default masks have 30,000 slots, and FULL
+ * framing adds a 7-byte header. A 500-byte payload needs 4,056 bits, so `largestFit`
+ * is floor(29,999 / 4,055) = 7, which shares no factor with 3: the answer is 7. A
+ * 1,000-byte payload gives `largestFit` 3, which does, so the answer is 2.
+ *
+ * Returns 1 when the stream fits in one slot (an empty payload with RAW framing).
+ * Throws {@link CapacityExceededError} when the payload doesn't fit even at a slot
+ * stride of 1, `RangeError` for invalid options or a `payloadLength` that isn't a
+ * whole number of at least 0, and `PixelBufferError` for an invalid image.
+ */
+export function slotStrideToFill(
+  carrierImage: PixelBuffer,
+  payloadLength: number,
+  options: SlotStrideToFillOptions = {},
+): number {
+  // The codec validates the image, the masks and the framing exactly as encode will.
+  const codec = new LsbCodec({ channelMasks: options.channelMasks, framing: options.framing });
+  const capacity = codec.capacity(carrierImage);
+  if (!Number.isSafeInteger(payloadLength) || payloadLength < 0) {
+    throw new RangeError(
+      `payloadLength must be a whole number of at least 0, got ${payloadLength}`,
+    );
+  }
+
+  const framing = options.framing ?? Framing.FULL;
+  const slotsPerPixel = buildPlan(
+    options.channelMasks ?? DEFAULT_CHANNEL_MASKS,
+    DEFAULT_SLOT_STRIDE,
+  ).slotChannel.length;
+  const totalSlots = carrierImage.width * carrierImage.height * slotsPerPixel;
+  const totalBits = (HEADER_SIZES[framing] + payloadLength) * BITS_PER_BYTE;
+  if (totalBits > totalSlots) {
+    throw new CapacityExceededError(payloadLength, capacity);
+  }
+  if (totalBits <= 1) {
+    return DEFAULT_SLOT_STRIDE;
+  }
+
+  let slotStride = Math.floor((totalSlots - 1) / (totalBits - 1));
+  while (gcd(slotStride, slotsPerPixel) !== 1) {
+    slotStride--;
+  }
+  return slotStride;
 }

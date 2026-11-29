@@ -52,6 +52,7 @@ import {
 import {
   LsbCodec,
   buildPlan,
+  gcd,
   storableBytes,
   readPayloadExtent,
   BITS_PER_BYTE,
@@ -111,14 +112,6 @@ export interface GpuLsbOptions extends LsbOptions {
 // ---------------------------------------------------------------------------
 // Host-side block sizing — the only integer divisions, done in JS where exact
 // ---------------------------------------------------------------------------
-
-/** Greatest common divisor, via the Euclidean algorithm. */
-function gcd(first: number, second: number): number {
-  while (second !== 0) {
-    [first, second] = [second, first % second];
-  }
-  return first;
-}
 
 /**
  * Least common multiple — the smallest amount of data that is a whole number of

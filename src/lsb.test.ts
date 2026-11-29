@@ -7,7 +7,14 @@ import {
 } from './pixel-buffer';
 import { CapacityExceededError, MalformedStegoError } from './codec';
 import { Framing, HEADER_SIZES } from './framing';
-import { LsbCodec, buildPlan, readPayloadExtent, splitSlotStride, storableBytes } from './lsb';
+import {
+  LsbCodec,
+  buildPlan,
+  readPayloadExtent,
+  slotStrideToFill,
+  splitSlotStride,
+  storableBytes,
+} from './lsb';
 
 function toBytes(text: string): Uint8Array {
   return Uint8Array.from(text, (ch) => ch.charCodeAt(0));
@@ -736,5 +743,112 @@ describe('splitSlotStride', () => {
       });
       expect(wholePixels * slotsPerPixel + leftoverSlots).toBe(slotStride);
     }
+  });
+});
+
+/** Greatest common divisor, written out here so the tests don't lean on the code under test. */
+function testGcd(first: number, second: number): number {
+  return second === 0 ? first : testGcd(second, first % second);
+}
+
+describe('slotStrideToFill', () => {
+  it('matches the worked examples in #38', () => {
+    // 100x100 pixels with the default masks: 30,000 slots. FULL framing: 7-byte header.
+    const carrierImage = carrier(100, 100);
+    // 500 bytes: 4,056 bits, largestFit = floor(29,999 / 4,055) = 7, coprime with 3.
+    expect(slotStrideToFill(carrierImage, 500)).toBe(7);
+    // 1,000 bytes: 8,056 bits, largestFit = floor(29,999 / 8,055) = 3, which shares a
+    // factor with 3, so 2.
+    expect(slotStrideToFill(carrierImage, 1000)).toBe(2);
+  });
+
+  it('spreads the payload to the bottom of the image, and round-trips', async () => {
+    const carrierImage = carrier(100, 100);
+    const payload = patterned(500);
+    const slotStride = slotStrideToFill(carrierImage, payload.length);
+    const codec = new LsbCodec({ slotStride });
+    const stego = await codec.encode(carrierImage, payload);
+    expect(await codec.decode(stego)).toEqual(payload);
+
+    // The last stream bit lands in slot 4,055 * 7 = 28,385: pixel 9,461, in row 94 of
+    // 100. At slotStride 1 it would land in row 13.
+    const lastChanged = Math.max(...changedGlobalSlots(carrierImage, stego, [1, 1, 1]));
+    expect(lastChanged).toBeLessThanOrEqual(28385);
+    expect(Math.floor(lastChanged / 3 / 100)).toBeGreaterThanOrEqual(90);
+  });
+
+  it('picks the largest slot stride that fits and shares no factor with slotsPerPixel', () => {
+    const images = [carrier(100, 100, 4), carrier(37, 53, 3), carrier(16, 16, 4)];
+    for (const carrierImage of images) {
+      for (const channelMasks of [...MASK_SETS, [3, 3, 3]]) {
+        for (const framing of Object.values(Framing)) {
+          const slotsPerPixel = buildPlan(channelMasks, 1).slotChannel.length;
+          const capacityAt = (slotStride: number) =>
+            new LsbCodec({ channelMasks, framing, slotStride }).capacity(carrierImage);
+          // At least 1 byte: an empty RAW stream fits at any slot stride.
+          const lengths = [1, 50, 7, 2].map((divisor) =>
+            Math.max(1, Math.floor(capacityAt(1) / divisor)),
+          );
+          for (const payloadLength of [1, ...lengths]) {
+            const label = `${carrierImage.width}x${carrierImage.height} [${channelMasks}] ${framing} ${payloadLength} B`;
+            const options = { channelMasks, framing };
+            const slotStride = slotStrideToFill(carrierImage, payloadLength, options);
+            expect(testGcd(slotStride, slotsPerPixel), label).toBe(1);
+            expect(capacityAt(slotStride), label).toBeGreaterThanOrEqual(payloadLength);
+            // Capacity only shrinks as the slot stride grows, so if the next slot stride
+            // that shares no factor doesn't fit, no larger one does.
+            let larger = slotStride + 1;
+            while (testGcd(larger, slotsPerPixel) !== 1) {
+              larger++;
+            }
+            expect(capacityAt(larger), label).toBeLessThan(payloadLength);
+          }
+        }
+      }
+    }
+  });
+
+  it('returns 1 for a payload that only fits when every slot is used', () => {
+    const carrierImage = carrier(16, 16);
+    expect(slotStrideToFill(carrierImage, new LsbCodec().capacity(carrierImage))).toBe(1);
+  });
+
+  it('returns 1 when the stream fits in one slot: an empty payload with RAW framing', () => {
+    expect(slotStrideToFill(carrier(16, 16), 0, { framing: Framing.RAW })).toBe(1);
+  });
+
+  it('throws CapacityExceededError, with the capacity at slotStride 1, when nothing fits', () => {
+    const carrierImage = carrier(16, 16);
+    const capacity = new LsbCodec().capacity(carrierImage);
+    expect(slotStrideToFill(carrierImage, capacity - 1)).toBeGreaterThanOrEqual(1);
+    expect(slotStrideToFill(carrierImage, capacity)).toBe(1);
+    expect(() => slotStrideToFill(carrierImage, capacity + 1)).toThrow(
+      expect.objectContaining({
+        name: 'CapacityExceededError',
+        requiredBytes: capacity + 1,
+        availableBytes: capacity,
+      }),
+    );
+    // A carrier too small for even the header.
+    expect(() => slotStrideToFill(blank(2, 2), 0)).toThrow(CapacityExceededError);
+  });
+
+  it('rejects invalid input', () => {
+    const carrierImage = carrier(16, 16);
+    for (const payloadLength of [-1, 1.5, NaN, Infinity, '5' as unknown as number]) {
+      const call = () => slotStrideToFill(carrierImage, payloadLength);
+      expect(call, String(payloadLength)).toThrow(RangeError);
+    }
+    const noPlanes = { channelMasks: [0, 0, 0] };
+    expect(() => slotStrideToFill(carrierImage, 1, noPlanes)).toThrow(RangeError);
+    const unknownFraming = { framing: 'nope' as unknown as Framing };
+    expect(() => slotStrideToFill(carrierImage, 1, unknownFraming)).toThrow(RangeError);
+    const malformed: PixelBuffer = {
+      data: new Uint8ClampedArray(0),
+      width: 0,
+      height: 1,
+      channels: 4,
+    };
+    expect(() => slotStrideToFill(malformed, 1)).toThrow(PixelBufferError);
   });
 });
