@@ -17,7 +17,7 @@ copies the image into a GPU **buffer**, runs the kernel on it, and copies the
 result back out. The helpers for both directions live in `src/gpu-codec.ts`, and
 `encodeOnGpu` and `decodeOnGpu` in `src/lsb-gpu.ts` put them together.
 
-Here is one encode. Every arrow is a copy.
+Here is one encode. Every one-way arrow is a copy.
 
 ![Where the bytes go during one GPU encode](images/gpu-memory-round-trip.svg)
 
@@ -28,11 +28,13 @@ Here is one encode. Every arrow is a copy.
 2. **Upload.** TypeGPU creates each GPU buffer the first time it's needed, which
    here is the moment the kernel is launched. It opens the new buffer's memory to
    JavaScript, copies the words in, and then hands the buffer to the GPU. The
-   payload, the plan (which bits of which channels carry data) and a few sizes
-   travel the same way, as three small buffers.
-3. **Run the kernel.** The kernel reads the carrier and the payload, and writes
-   every word of the output buffer. The carrier is bound read-only, so every
-   worker always sees the original pixels.
+   image's words go straight into the output buffer. The payload, the plan (which
+   bits of which channels carry data) and a few sizes travel the same way, as three
+   small buffers.
+3. **Run the kernel.** The kernel reads the payload and edits the output buffer in
+   place. It visits only the pixels the stream reaches, so every other byte keeps
+   the value it was uploaded with. Each word belongs to one worker, so no worker
+   sees another's changes half done.
 4. **Copy on the GPU.** WebGPU doesn't let a buffer be both writable by a kernel
    and readable by JavaScript. So `readBytes` copies the output into a
    **staging buffer** that JavaScript is allowed to read.
@@ -66,18 +68,17 @@ apart, and errors from other GPU work never land in a call's scope.
 
 ## How much memory one call takes
 
-At the end of an encode, six image-sized areas exist at once:
+At the end of an encode, five image-sized areas exist at once:
 
 | where | what           | freed                                    |
 | ----- | -------------- | ---------------------------------------- |
 | CPU   | your image     | by you                                   |
 | CPU   | packed words   | by the garbage collector                 |
 | CPU   | result image   | by you                                   |
-| GPU   | carrier buffer | when the call ends                       |
 | GPU   | output buffer  | when the call ends                       |
 | GPU   | staging buffer | straight away, at the end of `readBytes` |
 
-For a 2048x2048 RGBA image each one is 16 MiB, so a call peaks at about 96 MiB.
+For a 2048x2048 RGBA image each one is 16 MiB, so a call peaks at about 80 MiB.
 
 Where the GPU side physically lives depends on the hardware. On Apple Silicon the
 CPU and GPU share the same RAM, but WebGPU still makes you copy through buffers.
@@ -100,11 +101,13 @@ extract kernel. Later calls reuse them.
 
 ## Decode is the same trip, smaller
 
-Decode makes the same round trip, with two differences:
+Decode makes the same round trip, with three differences:
 
 - **The header is read first, on the CPU.** It's only a handful of bytes, so
   `readPayloadExtent` reads and checks it without the GPU, and learns how long the
   payload is.
+- **The image goes into a carrier buffer of its own.** The kernel only reads it, so
+  it's bound read-only.
 - **Only the payload comes back.** The output and staging buffers are sized to the
   payload, not to the image, so the readback is much smaller.
 

@@ -37,21 +37,22 @@ Three things work differently from a task queue:
 
 ## Splitting the embed work
 
-Each worker owns part of the output and is the only one that writes it. With RGBA, the
-natural share is one 32-bit word, which is exactly one pixel. The worker copies its
-word from the carrier into the output and sets the payload bits that belong in it. No
-other worker touches that word.
+Each worker owns part of the output and is the only one that writes it. The output
+starts as a copy of the image, and the work is setting the payload bits in the pixels
+the stream reaches. With RGBA, the natural share is one pixel, which is exactly one
+32-bit word. The worker sets the payload bits that belong in its pixel, and no other
+worker touches that word.
 
 A finer split, one worker per payload bit, would break. With masks such as `[3, 0, 0]`,
 two bits go into the same red byte. Two workers would each read that byte, set their
 own bit and write it back, and the second write would erase the first. Giving each
 word to exactly one worker rules this out without locks or atomics.
 
-Each worker also needs to know which payload bits belong in its word, without asking
-any other worker. It computes them from its index, with the formula in
-[gpu-bit-mapping.md](gpu-bit-mapping.md). With RGB, pixels don't fit evenly into
-words, so a worker owns a block of 3 words and 4 pixels instead. The same guide
-explains why.
+Each worker also needs to know which pixels are its own and which payload bits belong
+in them, without asking any other worker. It computes both from its index, with the
+formulas in [gpu-bit-mapping.md](gpu-bit-mapping.md). With RGB, pixels don't fit
+evenly into words, so a worker owns a block of 4 pixels instead, which is 3 words.
+The same guide explains why.
 
 ## The grid-stride loop
 
@@ -98,13 +99,14 @@ at the same time, because nothing changes it.
 |               | embed             | extract               |
 | ------------- | ----------------- | --------------------- |
 | a worker owns | part of the image | part of the payload   |
-| it reads      | its own block     | a run of pixels       |
-| it writes     | its own block     | its own payload words |
+| it reads      | its own pixels    | a run of pixels       |
+| it writes     | its own pixels    | its own payload words |
 
 The two kernels also differ in scale. For a 1920x1080 RGBA image with the default
 masks and a full payload, embed has 2,073,600 blocks of one pixel each, while extract
 has 64,800 blocks of 32 pixels: 32 times fewer workers, each doing 32 times more work.
-That's still plenty to keep a GPU busy.
+That's still plenty to keep a GPU busy. Embed only has blocks for the pixels the
+stream reaches, so a short payload takes few workers, whatever the image's size.
 
 Two more details:
 

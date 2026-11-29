@@ -119,9 +119,10 @@ def box(cls, x, y, w, h, title, subtitle=None, radius=8, title_cls="title"):
     return "".join(parts)
 
 
-def arrow(x1, y1, x2, y2, hot=False):
+def arrow(x1, y1, x2, y2, hot=False, two_way=False):
     cls, marker = ("hot-line", "arrow-hot") if hot else ("line", "arrow")
-    return f'<line class="{cls}" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" marker-end="url(#{marker})"/>'
+    start = f' marker-start="url(#{marker})"' if two_way else ""
+    return f'<line class="{cls}" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"{start} marker-end="url(#{marker})"/>'
 
 
 def bracket(x1, x2, y, ticks_down=True, depth=6, cls="line"):
@@ -145,38 +146,37 @@ DIAGRAMS = {}
 # gpu-memory.md: where the bytes go during one encode
 # ---------------------------------------------------------------------------
 round_trip = [
-    '<rect class="container" x="40" y="30" width="230" height="530" rx="12"/>',
+    '<rect class="container" x="40" y="30" width="230" height="430" rx="12"/>',
     text(155, 54, "CPU memory (JavaScript)", "title"),
-    '<rect class="container" x="410" y="30" width="230" height="530" rx="12"/>',
+    '<rect class="container" x="410" y="30" width="230" height="430" rx="12"/>',
     text(525, 54, "GPU memory", "title"),
-    box("cpu", 60, 80, 190, 56, "Your image", "Uint8ClampedArray"),
-    arrow(155, 136, 155, 176),
-    box("cpu", 60, 180, 190, 56, "Packed words", "Uint32Array copy"),
-    box("cpu", 60, 280, 190, 56, "Payload and plan", "bits, slots, sizes"),
-    box("cpu", 60, 480, 190, 56, "Result image", "new Uint8Array"),
-    arrow(250, 208, 426, 208),
-    text(340, 194, "upload"),
+    box("cpu", 60, 80, 190, 56, "Payload and plan", "bits, slots, sizes"),
+    box("cpu", 60, 180, 190, 56, "Your image", "Uint8ClampedArray"),
+    arrow(155, 236, 155, 276),
+    box("cpu", 60, 280, 190, 56, "Packed words", "Uint32Array copy"),
+    box("cpu", 60, 380, 190, 56, "Result image", "new Uint8Array"),
+    arrow(250, 108, 426, 108),
+    text(340, 94, "upload"),
     arrow(250, 308, 426, 308),
     text(340, 294, "upload"),
-    box("gpu", 430, 180, 190, 56, "Carrier buffer", "read-only in kernel"),
-    arrow(525, 236, 525, 276),
-    box("neutral", 430, 280, 190, 56, "Kernel", "parallel workers"),
+    box("neutral", 430, 80, 190, 56, "Kernel", "parallel workers"),
+    arrow(525, 140, 525, 276, two_way=True),
+    text(535, 208, "edits in place", anchor="start"),
+    box("gpu", 430, 280, 190, 56, "Output buffer", "starts as your image"),
     arrow(525, 336, 525, 376),
-    box("gpu", 430, 380, 190, 56, "Output buffer", "kernel writes here"),
-    arrow(525, 436, 525, 476),
-    text(535, 456, "GPU-side copy", anchor="start"),
-    box("gpu", 430, 480, 190, 56, "Staging buffer", "CPU can map it"),
-    arrow(430, 508, 254, 508),
-    text(340, 494, "map, copy out"),
+    text(535, 356, "GPU-side copy", anchor="start"),
+    box("gpu", 430, 380, 190, 56, "Staging buffer", "CPU can map it"),
+    arrow(430, 408, 254, 408),
+    text(340, 394, "map, copy out"),
 ]
 DIAGRAMS["gpu-memory-round-trip.svg"] = document(
     680,
-    580,
+    480,
     "Where the bytes go during one GPU encode",
     "Two columns, CPU memory and GPU memory. The image is packed into 32-bit words on the "
-    "CPU and uploaded to a carrier buffer. The kernel reads it together with the payload and "
-    "writes an output buffer, which is copied to a staging buffer, mapped, and copied back "
-    "into a new image on the CPU.",
+    "CPU and uploaded into the output buffer, and the payload and plan are uploaded for the "
+    "kernel. The kernel edits the output buffer in place, which is then copied to a staging "
+    "buffer, mapped, and copied back into a new image on the CPU.",
     round_trip,
 )
 
@@ -296,9 +296,9 @@ DIAGRAMS["gpu-pixel-bits.svg"] = document(
     680,
     370,
     "One RGBA pixel before and after encoding",
-    "An RGBA pixel is one 32-bit word. The kernel copies it to the output, then writes the "
-    "first three bits of the letter S, 0 1 0, into the lowest bit of red, green and blue. "
-    "Alpha is untouched.",
+    "An RGBA pixel is one 32-bit word. The output starts as a copy of it, and the kernel "
+    "writes the first three bits of the letter S, 0 1 0, into the lowest bit of red, green "
+    "and blue. Alpha is untouched.",
     pixel,
 )
 

@@ -306,11 +306,14 @@ describe('kernels compile to WGSL', () => {
     }
   });
 
-  it('declares the carrier read-only and the output writable', () => {
-    for (const wgsl of [encode, decode]) {
-      expect(wgsl).toContain('var<storage, read> carrier');
-      expect(wgsl).toContain('var<storage, read_write> output');
-    }
+  it('gives the embed kernel no carrier: it edits the output, an upload of the carrier', () => {
+    expect(encode).not.toMatch(/var<storage[^>]*> carrier\b/);
+    expect(encode).toContain('var<storage, read_write> output');
+  });
+
+  it('declares the extract carrier read-only and its output writable', () => {
+    expect(decode).toMatch(/var<storage, read> carrier\b/);
+    expect(decode).toContain('var<storage, read_write> output');
   });
 });
 
