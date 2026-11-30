@@ -343,6 +343,49 @@ DIAGRAMS["bit-mapping-rgba.svg"] = document(
 )
 
 # ---------------------------------------------------------------------------
+# gpu-bit-mapping.md: where the stream bits go at different slot strides
+# ---------------------------------------------------------------------------
+LATTICE_PIXELS, LATTICE_SLOTS = 5, 3  # five pixels, default masks: R, G, B
+LATTICE_X0, LATTICE_W, LATTICE_STEP, LATTICE_GAP = 140, 28, 32, 12
+LATTICE_ROWS = [1, 2, 4, 3]  # slot strides, in the order the README's table lists them
+
+
+def lattice_x(global_slot_index):
+    pixel_index, slot = divmod(global_slot_index, LATTICE_SLOTS)
+    return LATTICE_X0 + pixel_index * (LATTICE_SLOTS * LATTICE_STEP + LATTICE_GAP) + slot * LATTICE_STEP
+
+
+lattice = []
+for pixel_index in range(LATTICE_PIXELS):
+    x1 = lattice_x(pixel_index * LATTICE_SLOTS)
+    x2 = lattice_x(pixel_index * LATTICE_SLOTS + LATTICE_SLOTS - 1) + LATTICE_W
+    lattice.append(text((x1 + x2) / 2, 26, f"pixel {pixel_index}"))
+    lattice.append(bracket(x1, x2, 38))
+for row, slot_stride in enumerate(LATTICE_ROWS):
+    y = 50 + row * 46
+    lattice.append(text(40, y + 15, f"slotStride {slot_stride}", "label mono", anchor="start"))
+    for global_slot_index in range(LATTICE_PIXELS * LATTICE_SLOTS):
+        stream_bit, off_lattice = divmod(global_slot_index, slot_stride)
+        if off_lattice == 0:
+            cell = box("hot", lattice_x(global_slot_index), y, LATTICE_W, 30, str(stream_bit), radius=4, title_cls="title mono")
+        else:
+            channel = "RGB"[global_slot_index % LATTICE_SLOTS]
+            cell = box("neutral faded", lattice_x(global_slot_index), y, LATTICE_W, 30, channel, radius=4)
+        lattice.append(cell)
+lattice.append(text(40, 254, "Cells show the stream bit each slot holds. Stream bit j goes into global slot j × slotStride.", anchor="start"))
+lattice.append(text(40, 274, "With 4, no pixel holds more than one bit. 3 shares a factor with 3 slots, so it reaches red only.", anchor="start"))
+DIAGRAMS["slot-stride.svg"] = document(
+    680,
+    294,
+    "Where the stream bits go at slot strides 1, 2, 4 and 3",
+    "Five RGBA pixels with the default masks, three slots each. With slot stride 1, stream bits "
+    "0 to 14 fill every slot in order. With 2, bits 0 to 7 fill every other slot. With 4, bits "
+    "0 to 3 go into R of pixel 0, G of pixel 1, B of pixel 2 and R of pixel 4. With 3, bits 0 "
+    "to 4 all go into red.",
+    lattice,
+)
+
+# ---------------------------------------------------------------------------
 # gpu-bit-mapping.md: the same rule on the CPU (one cursor) and the GPU (per worker)
 # ---------------------------------------------------------------------------
 GROUP_X = [57, 259, 461]  # left edge of each pixel's three slots
