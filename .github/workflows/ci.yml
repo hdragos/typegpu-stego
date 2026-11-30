@@ -7,6 +7,10 @@ on:
     branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
 
+# CI only reads the code: its token can't write to the repository.
+permissions:
+  contents: read
+
 jobs:
   quality:
     # Always run on push; on PRs, skip while the PR is a draft.

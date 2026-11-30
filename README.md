@@ -2,16 +2,20 @@
 
 Isomorphic TypeScript steganography library — runs in the browser and on the server, using [TypeGPU](https://typegpu.com) for WebGPU-accelerated encode/decode with automatic CPU fallback when no GPU is available.
 
+Try it in your browser with [Stegodon](https://hdragos.github.io/typegpu-stego-showcase/),
+the showcase app.
+
 ## Status
 
-Early development. LSB steganography works on the CPU and on the GPU, with automatic
-CPU fallback. PVD is next.
+Version 0.1.0. LSB steganography works on the CPU and on the GPU, with automatic CPU
+fallback. PVD is next. Until 1.0, a minor version can change the API; the
+[changelog](CHANGELOG.md) says what changed.
 
 ## Quick start
 
-> The package isn't on npm yet. To try it, clone this repository, run
-> `pnpm install` and `pnpm build`, and import from `dist/index.js` instead of
-> `'typegpu-stego'`.
+```bash
+npm install typegpu-stego
+```
 
 ```ts
 import { createLsbCodec, createPixelBuffer } from 'typegpu-stego';
