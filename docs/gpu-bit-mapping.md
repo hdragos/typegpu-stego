@@ -106,8 +106,9 @@ payload with the 7-byte FULL header needs 4,056 bits, so the answer is
 floor(29,999 / 4,055) = 7, and the last bit lands in row 94. A 1,000-byte payload
 gives 3, which shares a factor with 3, so it reaches red only.
 
-The cursor, on the CPU and on the GPU, moves `slotStride` slots on per bit. Finding the pixel of a global
-slot takes a division, so the host splits `slotStride` once, with `splitSlotStride`:
+The cursor, on the CPU and on the GPU, moves `slotStride` slots on per bit. Finding
+the pixel of a global slot takes a division, so the host splits `slotStride` once,
+with `splitSlotStride`:
 
 ```
 slotStride = slotStrideWholePixels * slotsPerPixel + slotStrideLeftoverSlots
@@ -200,7 +201,9 @@ caps two values so that every uniform fits a `u32`, without changing what the ke
 compute. `cappedSlotStride` caps `slotStride` at `totalSlots`: any larger value
 reaches only slot 0 anyway. `pixelsPerBlockUniform` caps `pixelsPerBlock` at the pixel
 count: with two blocks or more, block 1 starts inside the image, so it's below that
-already, and a single block only ever multiplies it by 0.
+already, and a single block only ever multiplies it by 0. Encode and decode both get
+the capped slot stride and its split from `slotStrideUniforms`, so the two can't
+drift apart.
 
 ## The embed arithmetic
 
@@ -289,11 +292,13 @@ padding.
 ## Decode
 
 Decode reads the same slots in the same order. The CPU reads the header first, then
-works out where the payload starts: stream bit `startByte * 8`, which lives in global
-slot `startByte * 8 * slotStride`. This is the only division decode needs:
+works out where the payload starts: stream bit `startBit`, which lives in global slot
+`startBit * slotStride`. This is the only division decode needs, on the CPU
+(`extractBytes`) and on the GPU (`decodeOnGpu`) alike:
 
 ```
-startGlobalSlotIndex = startByte * 8 * slotStride
+startBit             = startByte * 8
+startGlobalSlotIndex = startBit * slotStride
 startPixel           = floor(startGlobalSlotIndex / slotsPerPixel)
 startSlot            = startGlobalSlotIndex mod slotsPerPixel
 ```

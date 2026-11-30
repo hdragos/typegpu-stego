@@ -192,7 +192,7 @@ for worker in range(WORKERS):
 owned = list(range(SELECTED, BLOCKS, WORKERS))
 for block in owned:
     grid.append(arrow(340, 78, BLOCK_X0 + block * BLOCK_STEP + BLOCK_W / 2, 176, hot=True))
-grid.append(text(BLOCK_X0, 162, "Image blocks", anchor="start"))
+grid.append(text(BLOCK_X0, 162, "Blocks", anchor="start"))
 for block in range(BLOCKS):
     x = BLOCK_X0 + block * BLOCK_STEP
     grid.append(box("hot" if block in owned else "neutral", x, 180, BLOCK_W, 36, str(block), radius=4))
@@ -216,7 +216,7 @@ DIAGRAMS["gpu-grid-stride.svg"] = document(
     680,
     310,
     "Grid-stride: ten blocks shared by three workers",
-    "Three workers above ten image blocks. Worker 1 handles blocks 1, 4 and 7, one per pass "
+    "Three workers above ten blocks. Worker 1 handles blocks 1, 4 and 7, one per pass "
     "of the loop. Every block is labelled with the one worker that handles it.",
     grid,
 )

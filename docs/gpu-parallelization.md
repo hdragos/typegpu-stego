@@ -110,7 +110,7 @@ has 64,800 blocks of 32 pixels: 32 times fewer workers, each doing 32 times more
 That's still plenty to keep a GPU busy. Embed only has blocks for the stream's bits,
 so a short payload takes few workers, whatever the image's size or the slot stride.
 
-Two more details:
+Three more details:
 
 - Every extract block starts at the same slot, so at each step all lanes take the same
   side of the cursor's rollover branch, and their plan lookups read the same address,

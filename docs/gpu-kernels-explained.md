@@ -167,7 +167,8 @@ The host computes the start, the only division in decode, and passes it to the k
 as a uniform:
 
 ```
-startGlobalSlotIndex = startByte * 8 * slotStride
+startBit             = startByte * 8
+startGlobalSlotIndex = startBit * slotStride
 startPixel           = floor(startGlobalSlotIndex / slotsPerPixel)
 startSlot            = startGlobalSlotIndex mod slotsPerPixel
 ```
