@@ -66,13 +66,23 @@ the green of pixel 1, the blue of pixel 2 and the red of pixel 4:
 
 ![Where the payload bits go at slot strides 1, 2, 4 and 3](docs/images/slot-stride.svg)
 
+`slotStrideToFill` picks the largest slot stride at which the payload still fits, so
+the payload reaches the bottom of the image:
+
 ```ts
-const codec = await createLsbCodec({ slotStride: 7 });
+import { createLsbCodec, slotStrideToFill } from 'typegpu-stego';
+
+const slotStride = slotStrideToFill(carrier, secret.length);
+const codec = await createLsbCodec({ slotStride });
 const stego = await codec.encode(carrier, secret);
 
 // The image doesn't record the slot stride, so decode with the same value.
 const found = await codec.decode(stego);
 ```
+
+If you set `channelMasks` or `framing`, pass the same values to `slotStrideToFill`
+as its third argument: `slotStrideToFill(carrier, secret.length, { channelMasks })`.
+It throws `CapacityExceededError` when the payload doesn't fit even with every slot.
 
 Things to know:
 
@@ -88,7 +98,8 @@ Things to know:
   the image's width times its slots per pixel lines them all up in one column.
 - **Avoid values that share a factor with the slots per pixel.** With the default
   masks (three slots per pixel), a slot stride of 3 or 6 only ever reaches red. That
-  amounts to a narrower mask, and stands out statistically. The codec allows it.
+  amounts to a narrower mask, and stands out statistically. The codec allows it, and
+  `slotStrideToFill` can return one.
 - **For now, it runs on the CPU.** A codec with a slot stride other than 1 runs on
   the CPU even when a GPU is available. The output is the same.
 

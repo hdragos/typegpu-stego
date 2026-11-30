@@ -25,7 +25,7 @@ column.
 | stream           | The framing header plus the payload: the bytes that actually get embedded.               | `stream`                                  |
 | bit-plane        | One bit position in a channel's byte. Plane 0 is the least significant bit.              | `plane`                                   |
 | slot             | One place a payload bit can go: a channel, and a bit-plane in it.                        | `slotsPerPixel`                           |
-| slot stride      | The distance, in slots, between the slots the stream uses.                               | `slotStride`                              |
+| slot stride      | The distance, in slots, between the slots the stream uses.                               | `slotStride`, `slotStrideToFill`          |
 | plan             | The slots of one pixel, in order. Every pixel uses the same plan.                        | `EmbedPlan`, `flattenPlan`                |
 | kernel           | A function that runs on the GPU. Also called a shader.                                   | —                                         |
 | embed, extract   | The two kernels. `encode` runs the embed kernel, and `decode` runs the extract kernel.   | `encodeKernel`, `decodeKernel`            |

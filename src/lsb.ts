@@ -453,3 +453,66 @@ export function extractBytes(
 
   return output;
 }
+
+/** Options for {@link slotStrideToFill}: the ones that decide how many slots there are. */
+export type SlotStrideToFillOptions = Pick<LsbOptions, 'channelMasks' | 'framing'>;
+
+/**
+ * The slot stride that spreads a payload of `payloadLength` bytes over the whole of
+ * `carrierImage`: the largest one at which the payload still fits. Encode and decode
+ * with it, like the masks: the decoder can't work it out for itself, because it
+ * doesn't know the payload's length before it reads the header, and the header uses
+ * the slot stride too.
+ *
+ * The stream's last bit lands in global slot `(totalBits - 1) * slotStride`, which
+ * must be inside the image:
+ *
+ * ```
+ * totalBits  = (headerBytes + payloadLength) * 8
+ * slotStride = floor((totalSlots - 1) / (totalBits - 1))
+ * ```
+ *
+ * The result can share a factor with `slotsPerPixel`, and then reaches only some of
+ * each pixel's slots: with the default masks, 3 reaches red only (see
+ * {@link LsbOptions.slotStride}). Skipping such values may become an option later.
+ *
+ * Worked example: 100x100 pixels with the default masks have 30,000 slots, and FULL
+ * framing adds a 7-byte header. A 500-byte payload needs 4,056 bits, so the answer is
+ * floor(29,999 / 4,055) = 7. A 1,000-byte payload needs 8,056 bits, so the answer is
+ * floor(29,999 / 8,055) = 3.
+ *
+ * Returns 1 when the stream fits in one slot (an empty payload with RAW framing).
+ * Throws {@link CapacityExceededError} when the payload doesn't fit even at a slot
+ * stride of 1, `RangeError` for invalid options or a `payloadLength` that isn't a
+ * whole number of at least 0, and `PixelBufferError` for an invalid image.
+ */
+export function slotStrideToFill(
+  carrierImage: PixelBuffer,
+  payloadLength: number,
+  options: SlotStrideToFillOptions = {},
+): number {
+  // The codec validates the image, the masks and the framing exactly as encode will.
+  const codec = new LsbCodec({ channelMasks: options.channelMasks, framing: options.framing });
+  const capacity = codec.capacity(carrierImage);
+  if (!Number.isSafeInteger(payloadLength) || payloadLength < 0) {
+    throw new RangeError(
+      `payloadLength must be a whole number of at least 0, got ${String(payloadLength)}`,
+    );
+  }
+
+  const framing = options.framing ?? Framing.FULL;
+  const slotsPerPixel = buildPlan(
+    options.channelMasks ?? DEFAULT_CHANNEL_MASKS,
+    DEFAULT_SLOT_STRIDE,
+  ).slotChannel.length;
+  const totalSlots = carrierImage.width * carrierImage.height * slotsPerPixel;
+  const totalBits = (HEADER_SIZES[framing] + payloadLength) * BITS_PER_BYTE;
+  if (totalBits > totalSlots) {
+    throw new CapacityExceededError(payloadLength, capacity);
+  }
+  if (totalBits <= 1) {
+    return DEFAULT_SLOT_STRIDE;
+  }
+
+  return Math.floor((totalSlots - 1) / (totalBits - 1));
+}
