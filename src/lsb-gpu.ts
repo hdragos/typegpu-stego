@@ -591,11 +591,11 @@ const decodeKernel = tgpu['~unstable'].computeFn({
 // ---------------------------------------------------------------------------
 
 /**
- * What a codec builds once and keeps, instead of rebuilding on every call: a TypeGPU
- * root for its device, and the two compute pipelines. TypeGPU compiles a pipeline the
- * first time it runs and reuses the result after that. So a codec's first GPU encode
- * compiles the embed kernel, its first GPU decode compiles the extract kernel, and
- * later calls compile nothing.
+ * What's built once per device, instead of on every call or for every codec: a TypeGPU
+ * root for the device, and the two compute pipelines. TypeGPU compiles a pipeline the
+ * first time it runs and reuses the result after that. So the first GPU encode on a
+ * device compiles the embed kernel, the first GPU decode compiles the extract kernel,
+ * and later calls compile nothing, whichever codec makes them.
  */
 interface LsbPipelines {
   readonly root: TgpuRoot;
@@ -603,7 +603,7 @@ interface LsbPipelines {
   readonly decodePipeline: TgpuComputePipeline;
 }
 
-/** Build a codec's root and pipelines. Nothing runs on the GPU until the first call. */
+/** Build a device's root and pipelines. Nothing runs on the GPU until the first call. */
 function buildLsbPipelines(device: GPUDevice): LsbPipelines {
   const root = tgpu.initFromDevice({ device });
   return {
@@ -611,6 +611,24 @@ function buildLsbPipelines(device: GPUDevice): LsbPipelines {
     encodePipeline: root.createComputePipeline({ compute: encodeKernel }),
     decodePipeline: root.createComputePipeline({ compute: decodeKernel }),
   };
+}
+
+/**
+ * Each device's root and pipelines. The kernels take the masks, the slot stride and every
+ * size as data, so one set serves every codec on a device, whatever its options. An app
+ * that makes a new codec for new options, such as a slot stride that follows the payload,
+ * doesn't compile the kernels again. A `WeakMap`, so a device's entry goes with the device.
+ */
+const pipelinesByDevice = new WeakMap<GPUDevice, LsbPipelines>();
+
+/** The root and pipelines for `device`: built for the first codec on it, then shared. */
+export function lsbPipelinesFor(device: GPUDevice): LsbPipelines {
+  let pipelines = pipelinesByDevice.get(device);
+  if (pipelines === undefined) {
+    pipelines = buildLsbPipelines(device);
+    pipelinesByDevice.set(device, pipelines);
+  }
+  return pipelines;
 }
 
 /**
@@ -808,8 +826,9 @@ export class GpuLsbCodec implements StegoCodec {
   private readonly plan: EmbedPlan;
   private readonly framing: Framing;
   /**
-   * The root and pipelines for the device, built once. Null when there's no device, and
-   * from the moment the device is lost.
+   * The device's root and pipelines, shared with every codec on it (see
+   * {@link lsbPipelinesFor}). Null when there's no device, and from the moment the device
+   * is lost.
    */
   private pipelines: LsbPipelines | null;
   private readonly minGpuBytes: number;
@@ -830,8 +849,9 @@ export class GpuLsbCodec implements StegoCodec {
       throw new RangeError(`minGpuBytes must be a non-negative finite number, got ${minGpuBytes}`);
     }
     this.minGpuBytes = minGpuBytes;
-    // Last, so the GPU objects are only built once every option is known to be valid.
-    this.pipelines = device === null ? null : buildLsbPipelines(device);
+    // Last, so the GPU objects are only looked up, or built, once every option is known
+    // to be valid.
+    this.pipelines = device === null ? null : lsbPipelinesFor(device);
     if (device !== null) {
       // A lost device never comes back, so from then on every call runs on the CPU. The
       // device keeps this handler until it's lost, so the handler only holds the codec

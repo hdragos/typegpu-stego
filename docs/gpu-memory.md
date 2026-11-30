@@ -96,10 +96,11 @@ goes even sooner, as soon as `readBytes` has copied the bytes out. `pnpm verify:
 checks this: it counts the GPU buffers that are alive, and fails if a call leaves
 one behind.
 
-What lives on is built once per codec: the TypeGPU root for its device, and the two
-compute pipelines. TypeGPU compiles each pipeline the first time it runs: a codec's
-first GPU encode compiles the embed kernel, and its first GPU decode compiles the
-extract kernel. Later calls reuse them.
+What lives on is built once per device, and shared by every codec on it: the TypeGPU
+root, and the two compute pipelines. TypeGPU compiles each pipeline the first time it
+runs: the first GPU encode on a device compiles the embed kernel, and the first GPU
+decode compiles the extract kernel. Later calls reuse them, even from a new codec with
+other options, such as another slot stride.
 
 ## Decode is the same trip, smaller
 

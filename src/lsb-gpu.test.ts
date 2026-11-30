@@ -19,6 +19,7 @@ import {
   setBitPlane,
   withByte,
   kernels,
+  lsbPipelinesFor,
   maxGpuCarrierBytes,
 } from './lsb-gpu';
 
@@ -35,10 +36,10 @@ function makeImage(width: number, height: number, channels: ChannelCount): Pixel
  * A stand-in device. Node has no WebGPU, so this only exercises the "a device is
  * present" branch of backend selection — never an actual dispatch.
  *
- * A codec builds its TypeGPU root and pipelines when it's created. That works with
- * this stand-in only because TypeGPU 0.11.9 doesn't use the device until the first
- * GPU call. If an upgrade changes that, these tests fail with errors from TypeGPU
- * rather than from backend selection.
+ * The first codec on a device builds the device's TypeGPU root and pipelines when it's
+ * created. That works with this stand-in only because TypeGPU 0.11.9 doesn't use the
+ * device until the first GPU call. If an upgrade changes that, these tests fail with
+ * errors from TypeGPU rather than from backend selection.
  *
  * Unless a test passes its own `lost` promise, the device is never lost.
  */
@@ -472,6 +473,52 @@ describe('slot stride on GpuLsbCodec', () => {
     const expected = await new LsbCodec({ slotStride: 7 }).encode(image, payload);
     expect(encoded.data).toEqual(expected.data);
     expect(await codec.decode(encoded)).toEqual(payload);
+  });
+});
+
+describe('pipelines per device', () => {
+  // Pipelines are compared with `===`: when two objects differ, `toBe` walks them for a
+  // hint, and a TypeGPU pipeline compiles itself when it's walked.
+
+  /** The pipelines a codec runs on: a private field, read here only to see that it's shared. */
+  const pipelinesOf = (codec: GpuLsbCodec) =>
+    (codec as unknown as { readonly pipelines: unknown }).pipelines;
+
+  it('shares one root and set of pipelines between the codecs on a device, whatever their options', () => {
+    const device = deviceWithStorageLimit(128 * 1024 * 1024);
+    const codecs = [
+      new GpuLsbCodec({ slotStride: 2 }, device),
+      new GpuLsbCodec({ slotStride: 7, channelMasks: [1, 2, 3] }, device),
+      new GpuLsbCodec({ framing: 'raw' }, device),
+    ];
+    for (const codec of codecs) {
+      expect(pipelinesOf(codec) === lsbPipelinesFor(device)).toBe(true);
+    }
+  });
+
+  it('builds others for another device', () => {
+    const first = deviceWithStorageLimit(128 * 1024 * 1024);
+    const second = deviceWithStorageLimit(128 * 1024 * 1024);
+    expect(lsbPipelinesFor(first) === lsbPipelinesFor(first)).toBe(true);
+    expect(lsbPipelinesFor(first) === lsbPipelinesFor(second)).toBe(false);
+  });
+
+  it('gives a codec without a device none', () => {
+    expect(pipelinesOf(new GpuLsbCodec({}, null))).toBeNull();
+  });
+
+  it('stops one codec using them once its device is lost, without unsharing them', async () => {
+    let loseDevice: () => void = () => undefined;
+    const lost = new Promise<void>((resolve) => {
+      loseDevice = () => resolve();
+    });
+    const device = deviceWithStorageLimit(128 * 1024 * 1024, lost);
+    const codec = new GpuLsbCodec({}, device);
+    const shared = lsbPipelinesFor(device);
+    loseDevice();
+    await lost;
+    expect(pipelinesOf(codec)).toBeNull();
+    expect(lsbPipelinesFor(device) === shared).toBe(true);
   });
 });
 
