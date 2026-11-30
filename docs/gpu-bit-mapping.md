@@ -87,7 +87,7 @@ so images encoded before the option existed still decode.
 - With a `slotStride` of at least `slotsPerPixel`, no pixel holds more than one bit.
 - A `slotStride` that shares a factor `g` with `slotsPerPixel` only ever reaches every
   `g`-th slot of each pixel. With the default masks, 3 reaches red only. The codec
-  allows it, but `slotStrideToFill` never returns one.
+  allows it, and `slotStrideToFill` can return one.
 - The decoder needs the same `slotStride`: the image doesn't record it, and the header
   is laid out with it too.
 
@@ -97,14 +97,13 @@ must be inside the image:
 
 ```
 totalBits  = (headerBytes + payloadLength) * 8
-largestFit = floor((totalSlots - 1) / (totalBits - 1))
-slotStride = the largest value <= largestFit that shares no factor with slotsPerPixel
+slotStride = floor((totalSlots - 1) / (totalBits - 1))
 ```
 
 For example, 100 x 100 pixels with the default masks have 30,000 slots. A 500-byte
-payload with the 7-byte FULL header needs 4,056 bits, so `largestFit` is
+payload with the 7-byte FULL header needs 4,056 bits, so the answer is
 floor(29,999 / 4,055) = 7, and the last bit lands in row 94. A 1,000-byte payload
-gives 3, which shares a factor with 3, so the answer is 2.
+gives 3, which shares a factor with 3, so it reaches red only.
 
 The CPU's cursor moves `slotStride` slots on per bit. Finding the pixel of a global
 slot takes a division, so the host splits `slotStride` once, with `splitSlotStride`:

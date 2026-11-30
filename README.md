@@ -98,8 +98,8 @@ Things to know:
   the image's width times its slots per pixel lines them all up in one column.
 - **Avoid values that share a factor with the slots per pixel.** With the default
   masks (three slots per pixel), a slot stride of 3 or 6 only ever reaches red. That
-  amounts to a narrower mask, and stands out statistically. The codec allows it, but
-  `slotStrideToFill` never returns one.
+  amounts to a narrower mask, and stands out statistically. The codec allows it, and
+  `slotStrideToFill` can return one.
 - **For now, it runs on the CPU.** A codec with a slot stride other than 1 runs on
   the CPU even when a GPU is available. The output is the same.
 

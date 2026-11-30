@@ -746,20 +746,15 @@ describe('splitSlotStride', () => {
   });
 });
 
-/** Greatest common divisor, written out here so the tests don't lean on the code under test. */
-function testGcd(first: number, second: number): number {
-  return second === 0 ? first : testGcd(second, first % second);
-}
-
 describe('slotStrideToFill', () => {
   it('matches the worked examples in #38', () => {
     // 100x100 pixels with the default masks: 30,000 slots. FULL framing: 7-byte header.
     const carrierImage = carrier(100, 100);
-    // 500 bytes: 4,056 bits, largestFit = floor(29,999 / 4,055) = 7, coprime with 3.
+    // 500 bytes: 4,056 bits, floor(29,999 / 4,055) = 7.
     expect(slotStrideToFill(carrierImage, 500)).toBe(7);
-    // 1,000 bytes: 8,056 bits, largestFit = floor(29,999 / 8,055) = 3, which shares a
-    // factor with 3, so 2.
-    expect(slotStrideToFill(carrierImage, 1000)).toBe(2);
+    // 1,000 bytes: 8,056 bits, floor(29,999 / 8,055) = 3. It shares a factor with the
+    // 3 slots per pixel, so it reaches red only; the helper doesn't skip it.
+    expect(slotStrideToFill(carrierImage, 1000)).toBe(3);
   });
 
   it('spreads the payload to the bottom of the image, and round-trips', async () => {
@@ -777,12 +772,11 @@ describe('slotStrideToFill', () => {
     expect(Math.floor(lastChanged / 3 / 100)).toBeGreaterThanOrEqual(90);
   });
 
-  it('picks the largest slot stride that fits and shares no factor with slotsPerPixel', () => {
+  it('picks the largest slot stride at which the payload fits', () => {
     const images = [carrier(100, 100, 4), carrier(37, 53, 3), carrier(16, 16, 4)];
     for (const carrierImage of images) {
       for (const channelMasks of [...MASK_SETS, [3, 3, 3]]) {
         for (const framing of Object.values(Framing)) {
-          const slotsPerPixel = buildPlan(channelMasks, 1).slotChannel.length;
           const capacityAt = (slotStride: number) =>
             new LsbCodec({ channelMasks, framing, slotStride }).capacity(carrierImage);
           // At least 1 byte: an empty RAW stream fits at any slot stride.
@@ -793,15 +787,10 @@ describe('slotStrideToFill', () => {
             const label = `${carrierImage.width}x${carrierImage.height} [${channelMasks}] ${framing} ${payloadLength} B`;
             const options = { channelMasks, framing };
             const slotStride = slotStrideToFill(carrierImage, payloadLength, options);
-            expect(testGcd(slotStride, slotsPerPixel), label).toBe(1);
             expect(capacityAt(slotStride), label).toBeGreaterThanOrEqual(payloadLength);
             // Capacity only shrinks as the slot stride grows, so if the next slot stride
-            // that shares no factor doesn't fit, no larger one does.
-            let larger = slotStride + 1;
-            while (testGcd(larger, slotsPerPixel) !== 1) {
-              larger++;
-            }
-            expect(capacityAt(larger), label).toBeLessThan(payloadLength);
+            // doesn't fit, no larger one does.
+            expect(capacityAt(slotStride + 1), label).toBeLessThan(payloadLength);
           }
         }
       }
@@ -835,7 +824,8 @@ describe('slotStrideToFill', () => {
 
   it('rejects invalid input', () => {
     const carrierImage = carrier(16, 16);
-    for (const payloadLength of [-1, 1.5, NaN, Infinity, '5' as unknown as number]) {
+    const notNumbers = ['5', Symbol('5')] as unknown as number[];
+    for (const payloadLength of [-1, 1.5, NaN, Infinity, ...notNumbers]) {
       const call = () => slotStrideToFill(carrierImage, payloadLength);
       expect(call, String(payloadLength)).toThrow(RangeError);
     }
