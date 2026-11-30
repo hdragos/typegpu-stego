@@ -7,6 +7,7 @@ import {
   CodecBackend,
   createPixelBuffer,
   Framing,
+  slotStrideToFill,
   type PixelBuffer,
   type ChannelCount,
 } from '../dist/index.js';
@@ -71,7 +72,9 @@ async function main() {
 
   const payload = new Uint8Array(Array.from({ length: 60 }, (_, i) => (i * 7 + 3) & 0xff));
 
-  const matrix: Array<[string, number, number, ChannelCount, readonly number[], Framing]> = [
+  // name, width, height, channels, masks, framing, and the slot stride (default 1)
+  type MatrixCase = [string, number, number, ChannelCount, readonly number[], Framing, number?];
+  const matrix: MatrixCase[] = [
     ['RGBA default masks', 64, 64, 4, [1, 1, 1], Framing.FULL],
     ['RGB  default masks', 64, 64, 3, [1, 1, 1], Framing.FULL],
     ['RGBA masks [1,2,3]', 64, 64, 4, [1, 2, 3], Framing.FULL],
@@ -90,12 +93,20 @@ async function main() {
     // workgroups against a 65,535 limit, and 2560x2160 asks for 86,400.
     ['RGBA 2048x2048 (was over the dispatch limit)', 2048, 2048, 4, [1, 1, 1], Framing.FULL],
     ['RGBA 2560x2160 (well over the limit)', 2560, 2160, 4, [1, 1, 1], Framing.FULL],
+    // Slot strides: stream bit j goes into global slot j * slotStride.
+    ['RGBA slotStride 7', 64, 64, 4, [1, 1, 1], Framing.FULL, 7],
+    ['RGB  slotStride 2', 64, 64, 3, [1, 1, 1], Framing.FULL, 2],
+    ['RGBA slotStride 3 (shares a factor)', 64, 64, 4, [1, 1, 1], Framing.FULL, 3],
+    ['RGBA masks [1,2,3] slotStride 6', 64, 64, 4, [1, 2, 3], Framing.FULL, 6],
+    ['RGB  all planes slotStride 25', 64, 64, 3, [255, 255, 255], Framing.FULL, 25],
+    ['RGB  partial block 63x63 slotStride 7', 63, 63, 3, [1, 1, 1], Framing.FULL, 7],
+    ['RGBA framing RAW slotStride 11', 64, 64, 4, [1, 1, 1], Framing.RAW, 11],
   ];
 
-  for (const [name, w, h, channels, channelMasks, framing] of matrix) {
+  for (const [name, w, h, channels, channelMasks, framing, slotStride] of matrix) {
     log(`=== ${name} ===`, 'head');
     const image = makeImage(w, h, channels);
-    const opts = { channelMasks, framing };
+    const opts = { channelMasks, framing, slotStride };
     const cpu = new LsbCodec(opts);
     const gpuCodec = await createLsbCodec({ ...opts, minGpuBytes: 0 });
 
@@ -154,6 +165,25 @@ async function main() {
     const gFull = await g.encode(image, full);
     check('exact-capacity encode matches CPU', eq(gFull.data, (await c.encode(image, full)).data));
     check('exact-capacity round-trip', eq(await g.decode(gFull), full));
+  } catch (err) {
+    check('no exception', false, String(err));
+  }
+
+  log('=== slotStrideToFill on a large image ===', 'head');
+  try {
+    // 2048x2048 RGBA with a 64 KiB payload: the slot stride spreads it to the bottom.
+    const image = makeImage(2048, 2048, 4);
+    const big = new Uint8Array(64 * 1024).map((_, i) => (i * 131 + 7) & 0xff);
+    const slotStride = slotStrideToFill(image, big.length);
+    log(`  slotStrideToFill: ${slotStride}`);
+    const g = await createLsbCodec({ slotStride, minGpuBytes: 0 });
+    const c = new LsbCodec({ slotStride });
+    check('picks GPU backend', g.backendFor(image) === CodecBackend.GPU);
+    const gEnc = await g.encode(image, big);
+    const cEnc = await c.encode(image, big);
+    check('GPU encode === CPU encode', eq(gEnc.data, cEnc.data), firstDiff(gEnc.data, cEnc.data));
+    const gDec = await g.decode(gEnc);
+    check('GPU round-trip', eq(gDec, big), firstDiff(gDec, big));
   } catch (err) {
     check('no exception', false, String(err));
   }
