@@ -701,7 +701,9 @@ describe('slot stride', () => {
     it('rejects a slot stride that is not a whole number of at least 1', () => {
       const notWholeOrTooSmall = [0, -1, -7, 1.5, NaN, Infinity, -Infinity, 2 ** 53];
       const notNumbers: readonly unknown[] = ['2', '1; DROP TABLE x', '__proto__', {}, [3], true];
-      for (const slotStride of [...notWholeOrTooSmall, ...notNumbers]) {
+      // A Symbol can't go in a template literal; it must still give a RangeError.
+      const symbol: unknown = Symbol('2');
+      for (const slotStride of [...notWholeOrTooSmall, ...notNumbers, symbol]) {
         const construct = () => new LsbCodec({ slotStride: slotStride as number });
         expect(construct, String(slotStride)).toThrow(RangeError);
       }

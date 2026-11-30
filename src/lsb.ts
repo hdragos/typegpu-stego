@@ -215,7 +215,11 @@ function validateMasks(masks: readonly number[]): void {
  */
 function validateSlotStride(slotStride: number): void {
   if (!Number.isSafeInteger(slotStride) || slotStride < 1) {
-    throw new RangeError(`slotStride must be a whole number of at least 1, got ${slotStride}`);
+    // String(), not a template literal: a template throws a TypeError on a Symbol,
+    // which would hide this RangeError.
+    throw new RangeError(
+      `slotStride must be a whole number of at least 1, got ${String(slotStride)}`,
+    );
   }
 }
 

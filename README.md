@@ -76,8 +76,10 @@ const found = await codec.decode(stego);
 
 Things to know:
 
-- **Capacity shrinks.** Only every `slotStride`-th slot carries data, so the
-  capacity is about the capacity at a slot stride of 1, divided by `slotStride`.
+- **Capacity shrinks.** Only every `slotStride`-th slot carries data, so the image
+  stores about `1 / slotStride` as many bytes, and the header still comes out of
+  those. For example, 16 x 16 pixels with the default masks hold 89 bytes of payload
+  at a slot stride of 1, but 6 at a slot stride of 7.
 - **Large payloads can't spread.** A slot stride of 2 roughly halves the capacity,
   so a payload bigger than that fits only at 1.
 - **A slot stride isn't a secret.** Anyone can find it by trying each value. It
