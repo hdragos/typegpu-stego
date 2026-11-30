@@ -247,6 +247,30 @@ export function pixelsPerBlockUniform(pixelsPerBlock: number, pixelCount: number
   return Math.min(pixelsPerBlock, pixelCount);
 }
 
+/** The slot stride values both GPU calls work out on the host; see {@link slotStrideUniforms}. */
+export interface SlotStrideUniforms {
+  /** Pixels in the image: the cap for `pixelsPerBlock` (see {@link pixelsPerBlockUniform}). */
+  readonly pixelCount: number;
+  /** The plan's slot stride, capped at the total slot count (see {@link cappedSlotStride}). */
+  readonly slotStride: number;
+  /** The cursor's step per bit: the capped slot stride's whole pixels. */
+  readonly slotStrideWholePixels: number;
+  /** The cursor's step per bit: the slots left over after those whole pixels. */
+  readonly slotStrideLeftoverSlots: number;
+}
+
+/**
+ * The slot stride as the GPU path uses it, for `carrierImage` and `plan`: capped at the
+ * total slot count, and split into the cursor's step. Shared by {@link encodeOnGpu}
+ * and {@link decodeOnGpu}, so the two can't drift apart.
+ */
+export function slotStrideUniforms(carrierImage: PixelBuffer, plan: EmbedPlan): SlotStrideUniforms {
+  const slotsPerPixel = plan.slotChannel.length;
+  const pixelCount = carrierImage.width * carrierImage.height;
+  const slotStride = cappedSlotStride(plan.slotStride, pixelCount * slotsPerPixel);
+  return { pixelCount, slotStride, ...splitSlotStride(slotStride, slotsPerPixel) };
+}
+
 /**
  * Flatten an {@link EmbedPlan} into `[channel0, plane0, channel1, plane1, ...]` for
  * upload as a small `array<u32>`. The kernels read slot `s`'s channel at `2*s` and
@@ -607,12 +631,8 @@ async function encodeOnGpu(
   const streamWords = packBytesToWords(stream);
   const planWords = flattenPlan(plan);
   const slotsPerPixel = plan.slotChannel.length;
-  const pixelCount = carrierImage.width * carrierImage.height;
-  const slotStride = cappedSlotStride(plan.slotStride, pixelCount * slotsPerPixel);
-  const { slotStrideWholePixels, slotStrideLeftoverSlots } = splitSlotStride(
-    slotStride,
-    slotsPerPixel,
-  );
+  const { pixelCount, slotStride, slotStrideWholePixels, slotStrideLeftoverSlots } =
+    slotStrideUniforms(carrierImage, plan);
   const { bitsPerBlock, pixelsPerBlock } = blockSizing(
     carrierImage.channels,
     slotsPerPixel,
@@ -703,19 +723,16 @@ async function decodeOnGpu(
   const device = root.device;
   const carrierWords = packBytesToWords(carrierImage.data);
   const planWords = flattenPlan(plan);
-  const pixelCount = carrierImage.width * carrierImage.height;
-  const slotStride = cappedSlotStride(plan.slotStride, pixelCount * slotsPerPixel);
-  const { slotStrideWholePixels, slotStrideLeftoverSlots } = splitSlotStride(
-    slotStride,
-    slotsPerPixel,
-  );
+  const { pixelCount, slotStride, slotStrideWholePixels, slotStrideLeftoverSlots } =
+    slotStrideUniforms(carrierImage, plan);
   const { wordsPerBlock, pixelsPerBlock } = decodeBlockSizing(slotsPerPixel, slotStride);
   const numWords = Math.ceil(count / BYTES_PER_WORD);
   const blockCount = Math.ceil(numWords / wordsPerBlock);
 
   // The one division decode needs, done here in JS where it is exact: stream bit
-  // `startBit` lives in global slot `startBit * slotStride`.
-  const startGlobalSlotIndex = startByte * BITS_PER_BYTE * slotStride;
+  // `startBit` lives in global slot `startBit * slotStride`, as in `extractBytes`.
+  const startBit = startByte * BITS_PER_BYTE;
+  const startGlobalSlotIndex = startBit * slotStride;
   const startPixel = Math.floor(startGlobalSlotIndex / slotsPerPixel);
   const startSlot = startGlobalSlotIndex % slotsPerPixel;
 

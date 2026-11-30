@@ -12,6 +12,7 @@ import {
   cappedSlotStride,
   decodeBlockSizing,
   pixelsPerBlockUniform,
+  slotStrideUniforms,
   flattenPlan,
   byteOfWord,
   bitOfByte,
@@ -253,6 +254,24 @@ describe('slot stride uniforms', () => {
     expect(pixelsPerBlockUniform(28, 10000)).toBe(28);
     expect(pixelsPerBlockUniform(10000, 10000)).toBe(10000);
     expect(pixelsPerBlockUniform(40000, 10000)).toBe(10000);
+  });
+
+  it('works out the capped slot stride and its split once, for both calls', () => {
+    // 100x100 pixels with the default masks: 10,000 pixels, 30,000 slots.
+    const image = makeImage(100, 100, 4);
+    expect(slotStrideUniforms(image, buildPlan([1, 1, 1], 7))).toEqual({
+      pixelCount: 10000,
+      slotStride: 7,
+      slotStrideWholePixels: 2,
+      slotStrideLeftoverSlots: 1,
+    });
+    // Past the total slot count, the slot stride is capped there: 30,000 = 10,000 × 3.
+    expect(slotStrideUniforms(image, buildPlan([1, 1, 1], Number.MAX_SAFE_INTEGER))).toEqual({
+      pixelCount: 10000,
+      slotStride: 30000,
+      slotStrideWholePixels: 10000,
+      slotStrideLeftoverSlots: 0,
+    });
   });
 
   it('keeps every value the kernels derive from the slot stride within a u32', () => {
