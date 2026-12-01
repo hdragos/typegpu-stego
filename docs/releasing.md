@@ -20,9 +20,14 @@ npm install https://github.com/hdragos/typegpu-stego/releases/download/v0.2.0/ty
    git push origin v0.2.0
    ```
 
-3. The `Release` workflow runs the checks, checks that the tag matches the version, packs
-   the package, and creates the GitHub release with it, using the changelog's notes for
-   that version.
+3. The `Release` workflow runs the checks, checks that the tag matches the version, and
+   packs the package. Then it creates the GitHub release as a draft, with the package and
+   the changelog's notes for that version, and publishes it.
+
+Releases are immutable (**Settings** → **General** → **Releases** → **Enable release
+immutability**): once published, a release's tag and files can't change, and GitHub adds
+an attestation that anyone can check them against. That's why the workflow attaches the
+package to a draft before publishing it.
 
 ## Publishing to npm later
 
