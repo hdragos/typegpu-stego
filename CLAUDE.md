@@ -118,5 +118,6 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
 
 **Releases**
 
-- A release bumps the version and the changelog in a PR, then a `v*` tag publishes
-  it to npm. The steps are in [docs/releasing.md](docs/releasing.md).
+- A release bumps the version and the changelog in a PR, then a `v*` tag builds the
+  package and attaches it to a GitHub release. The steps are in
+  [docs/releasing.md](docs/releasing.md).

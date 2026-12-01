@@ -13,8 +13,10 @@ fallback. PVD is next. Until 1.0, a minor version can change the API; the
 
 ## Quick start
 
+The package isn't on npm yet. Install it from its GitHub release:
+
 ```bash
-npm install typegpu-stego
+npm install https://github.com/hdragos/typegpu-stego/releases/download/v0.1.0/typegpu-stego-0.1.0.tgz
 ```
 
 ```ts

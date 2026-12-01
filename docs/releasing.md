@@ -1,16 +1,18 @@
 # Releasing
 
-Versions are published to [npm](https://www.npmjs.com/package/typegpu-stego) by the
-`Publish` workflow (`.github/workflows/publish.yml`), when a tag such as `v0.2.0` is
-pushed. npm trusts that workflow through OIDC, which npm calls
-[trusted publishing](https://docs.npmjs.com/trusted-publishers): no npm token is
-stored anywhere, and npm adds a provenance statement that links each version to the
-commit and workflow run that built it.
+Versions are released on GitHub by the `Release` workflow (`.github/workflows/release.yml`),
+when a tag such as `v0.2.0` is pushed. It builds the package and attaches it to a GitHub
+release, so anyone can install it without npm:
+
+```bash
+npm install https://github.com/hdragos/typegpu-stego/releases/download/v0.2.0/typegpu-stego-0.2.0.tgz
+```
 
 ## Each release
 
 1. In a PR, set the new version in `package.json`, and say what changed under a new
-   heading in `CHANGELOG.md`. Merge it once CI is green.
+   `## 0.2.0` heading in `CHANGELOG.md`. Merge it once CI is green. Update the version in
+   the README's install command too.
 2. Tag the merge commit on `master`, and push the tag:
 
    ```bash
@@ -18,29 +20,23 @@ commit and workflow run that built it.
    git push origin v0.2.0
    ```
 
-3. The `Publish` workflow runs the checks, checks that the tag matches the version,
-   and publishes. If that version is already on npm, it skips publishing rather than
-   failing.
-4. Write the GitHub release from the tag, with the changelog's notes:
-   `gh release create v0.2.0 --notes-file <notes>`.
+3. The `Release` workflow runs the checks, checks that the tag matches the version, packs
+   the package, and creates the GitHub release with it, using the changelog's notes for
+   that version.
 
-## Setting up trusted publishing
+## Publishing to npm later
 
-npm connects a workflow from the package's settings page, so the package has to exist
-first. The first version was published by hand:
+The package can move to npm at any time, without changes to the library:
 
-```bash
-npm login
-pnpm install
-pnpm build
-npm publish
-```
-
-Then connect the workflow, just before the next release: a new connection expires if
-no version is published through it within 2 days.
-
-1. On npmjs.com, open the package's **Settings**, then **Trusted publishing**.
-2. Choose **GitHub Actions**, and fill in `hdragos`, `typegpu-stego` and `publish.yml`.
-   Allow **npm publish**.
-3. Once a version has been published through the workflow, set **Publishing access**
-   to **Require two-factor authentication and disallow tokens**.
+1. Create an npm account. npm's two-factor authentication uses passkeys, such as Touch ID
+   or one on your phone.
+2. Publish the current version by hand: `npm login`, `pnpm install`, `pnpm build`, then
+   `npm publish`. npm connects a workflow from the package's settings, so the package has
+   to exist first.
+3. Add a publish step to the `Release` workflow, with the `id-token: write` permission,
+   and connect it under the package's **Settings** → **Trusted publishing** on npmjs.com:
+   GitHub Actions, `hdragos`, `typegpu-stego`, `release.yml`, with npm publish allowed.
+   Trusted publishing needs npm 11.5.1 or later, which Node 24 brings, and adds
+   provenance on its own. A new connection expires if nothing is published through it
+   within 2 days.
+4. Switch the README's install command to `npm install typegpu-stego`.
