@@ -81,13 +81,14 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
   functions / classes that we are mocking is either expensive, hard to setup
   or has little relevance and benefit to our tests.
 - Where applicable, invalid or malicious input (privilege escalation strings, common
-  payloads, etc) should be used as testin input
+  payloads, etc) should be used as test input
 - Make sure that all tests run and pass before pushing any code. The user
-  cand forego this either by force pushing the code themselves or by asking
+  can forego this either by force pushing the code themselves or by asking
   specifically to ignore failed tests.
 
-** Pull-requests **
-- PRs have 3 general sizes
+**Pull requests**
+
+- PRs have 5 general sizes
   1. 0 - 50 lines => Tiny
   2. 50 - 250 lines => Small
   3. 250 - 500 lines => Regular
@@ -114,3 +115,9 @@ tsup, Vitest, flat-config ESLint + Prettier. `pnpm run format`, `lint`,
 - CI must be green before merge: the `quality` job (format:check, lint,
   typecheck, build) and the `test` job. CI runs on pushes to master and on
   non-draft PRs.
+
+**Releases**
+
+- A release bumps the version and the changelog in a PR, then a `v*` tag builds the
+  package and attaches it to a GitHub release. The steps are in
+  [docs/releasing.md](docs/releasing.md).

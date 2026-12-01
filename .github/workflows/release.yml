@@ -1,0 +1,48 @@
+name: Release
+
+# Releases a version when its tag, such as v0.1.0, is pushed: it builds the package and
+# attaches it to a GitHub release, with that version's notes from CHANGELOG.md. The
+# package isn't on npm yet; see docs/releasing.md.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      # No dependency cache: a release builds from scratch.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run format:check
+      - run: pnpm run lint
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: pnpm run build
+      - name: Check that the tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - name: Pack the package
+        run: npm pack
+      - name: Take this version's notes from the changelog
+        run: |
+          version=$(node -p "require('./package.json').version")
+          awk -v heading="## $version" '$0 == heading { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md > notes.md
+          test -s notes.md
+      # A draft first, with the package attached, then published: once published, an
+      # immutable release can't take new files.
+      - name: Create the GitHub release as a draft, with the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" typegpu-stego-*.tgz --draft --title "$GITHUB_REF_NAME" --notes-file notes.md
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
